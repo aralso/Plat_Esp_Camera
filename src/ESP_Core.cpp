@@ -2636,7 +2636,7 @@ void setup()
     if (xTimer_Masq == NULL)  Serial.println("Erreur : timer xTimer_Masq non cree !");
 
     // Timer chaque 3 minutes pour test wifi
-    xTimer_3min= xTimerCreate ("3min", (uint32_t)3*60*(1000/portTICK_PERIOD_MS), pdTRUE, (void *) 0, vTimer3minCallback);
+    xTimer_3min= xTimerCreate ("3min", (uint32_t)9*60*(1000/portTICK_PERIOD_MS), pdTRUE, (void *) 0, vTimer3minCallback);  // 3 minutes -> 9 minutes
     if (xTimer_3min == NULL)  Serial.println("Erreur : timer xTimer_3min non cree !");
 
     // Timer chaque 24heures
@@ -5470,7 +5470,9 @@ static bool traitementHeureDate(uint8_t *message_in, uint8_t messageLength) // m
       time_t now = time(nullptr);
       uint32_t timestamp = (now > 0) ? (uint32_t)now : 0;
       if (sendProtocolTimestamp(message_in, message_in[1] & 0x7F, timestamp))
+      {
         if (log_detail>=3) Serial.printf(" [TIME] HLS: timestamp %lu transmis\n\r", (unsigned long)timestamp);
+      }
       else
         Serial.println(" [TIME] HLS: echec de transmission vers l'emetteur");
       return true;
@@ -6440,7 +6442,7 @@ void setupRoutes()
     httpProtocolReplyQueue = xQueueCreate(1, sizeof(HttpProtocolReply));
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    if (log_detail>=3) logRootHttpRequest(request);
+    if (log_detail>=4) logRootHttpRequest(request);
     request->send(200, "text/html", index_html);  // processor);
   });
 

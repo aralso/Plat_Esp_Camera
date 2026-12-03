@@ -84,7 +84,7 @@
 #define SDCARD
 //#define Temp_int_DHT22
 
-//#define END_NODE // Si non defini : il s'agit de la gateway
+#define END_NODE // Si non defini : il s'agit de la gateway
 
 #ifdef END_NODE
   // Device address identifier used in filenames (single letter or short string)

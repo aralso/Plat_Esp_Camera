@@ -11,8 +11,12 @@ namespace {
 static const uint8_t kChunkSize = 100;
 static const uint8_t kWindowSize = 3;
 static const uint8_t kMaxAttempts = 4;
-static const uint32_t kAckTimeoutMs = 45000;
+static const uint32_t kAckTimeoutMs = 25000;
+static const uint32_t kStartAckTimeoutMs = 10000;
 static const uint32_t kMinimumSendGapMs = 20;
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+static const uint32_t kLocalAckTimeoutMs = 1000;
+#endif
 static const uint32_t kMaxFileSize = 65535UL * kChunkSize;
 static const uint8_t kMaxBasename = 63;
 static const char kDestination = 'B';
@@ -21,6 +25,14 @@ struct TransferAck {
   uint16_t sequence;
   uint8_t code;
 };
+
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+struct LocalTransferAck {
+  uint16_t sequence;
+  uint8_t packetCode;
+  uint8_t status;
+};
+#endif
 
 struct TxChunk {
   bool used;
@@ -43,6 +55,9 @@ struct RxChunk {
 };
 
 static QueueHandle_t txAckQueue = NULL;
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+static QueueHandle_t txLocalAckQueue = NULL;
+#endif
 static QueueHandle_t rxWakeQueue = NULL;
 static SemaphoreHandle_t rxMutex = NULL;
 static TaskHandle_t rxWriterTask = NULL;
@@ -166,15 +181,77 @@ static uint8_t sendTransferPacket(uint8_t destination, uint8_t code,
   message[5] = static_cast<char>(sequence & 0xFF);
   if (bodyLength != 0)
     memcpy(&message[6], body, bodyLength);
+
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+  const uint8_t sendResult = envoie_mess_bin(message);
+  if (sendResult != 0)
+    return sendResult;
+
+  const uint32_t started = millis();
+  while ((uint32_t)(millis() - started) < kLocalAckTimeoutMs)
+  {
+    LocalTransferAck ack;
+    if (xQueueReceive(txLocalAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE)
+      continue;
+    if (ack.sequence != sequence || ack.packetCode != code)
+      continue;
+    if (ack.status == 'R')
+      continue;
+    return ack.status == 'K' ? 0 : 1;
+  }
+  return 1;
+#else
   return envoie_mess_bin(message);
+#endif
 }
 
 static bool ensureTxAckQueue()
 {
   if (txAckQueue == NULL)
     txAckQueue = xQueueCreate(12, sizeof(TransferAck));
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+  if (txLocalAckQueue == NULL)
+    txLocalAckQueue = xQueueCreate(12, sizeof(LocalTransferAck));
+  return txAckQueue != NULL && txLocalAckQueue != NULL;
+#else
   return txAckQueue != NULL;
+#endif
 }
+
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+static bool waitForHeaderRadioAck()
+{
+  const uint32_t started = millis();
+  while ((uint32_t)(millis() - started) < kStartAckTimeoutMs)
+  {
+    LocalTransferAck ack;
+    if (xQueueReceive(txLocalAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE)
+      continue;
+    if (ack.packetCode != 'A' || ack.sequence != 0)
+      continue;
+    if (ack.status == 'R')
+      return true;
+    if (ack.status == 'N')
+      return false;
+  }
+  return false;
+}
+
+static uint8_t waitForHeaderAppAck()
+{
+  const uint32_t started = millis();
+  while ((uint32_t)(millis() - started) < kStartAckTimeoutMs)
+  {
+    TransferAck ack;
+    if (xQueueReceive(txAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE ||
+        ack.sequence != 0)
+      continue;
+    if (ack.code == 'K' || ack.code == 'N' || ack.code == 'E')
+      return ack.code;
+  }
+  return 0;
+}
+#endif
 
 static bool ensureRxWriter()
 {
@@ -496,8 +573,86 @@ static bool sendFile(const char *sourcePath)
     Serial.println("[LORA FILE] Impossible de vider la file d'ACK");
     return false;
   }
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+  {
+  if (xQueueReset(txLocalAckQueue) != pdPASS)
+  {
+    source.close();
+    Serial.println("[LORA FILE] Impossible de vider la file d'ACK UART");
+    return false;
+  }
+
+  uint8_t firstChunk[kChunkSize] = {};
+  const uint8_t firstChunkLength = static_cast<uint8_t>(
+      (fileSize > kChunkSize) ? kChunkSize : fileSize);
+  if (source.read(firstChunk, firstChunkLength) != firstChunkLength)
+  {
+    source.close();
+    Serial.println("[LORA FILE] Lecture impossible du chunk seq=1");
+    return false;
+  }
+  const uint8_t firstChunkCode = (fileSize <= kChunkSize) ? 'C' : 'B';
+  const uint32_t startTxTick = millis();
+  for (uint8_t attempt = 1; attempt <= kMaxAttempts; ++attempt)
+  {
+    Serial.printf("[LORA FILE] Tentative %u: TX A seq=0 t=%lu ms\n\r",
+                  (unsigned)attempt, (unsigned long)millis());
+    if (sendTransferPacket(kDestination, 'A', 0, startBody,
+                           startBodyLength) != 0)
+    {
+      Serial.printf("[LORA FILE] ACK UART A seq=0 absent apres %lu ms\n\r",
+                    (unsigned long)(millis() - startTxTick));
+      continue;
+    }
+
+    if (!waitForHeaderRadioAck())
+    {
+      Serial.printf("[LORA FILE] Timeout ACK radio A seq=0 apres %lu ms\n\r",
+                    (unsigned long)(millis() - startTxTick));
+      continue;
+    }
+    Serial.printf("[LORA FILE] ACK radio A seq=0 recu apres %lu ms\n\r",
+                  (unsigned long)(millis() - startTxTick));
+
+    if (sendTransferPacket(kDestination, firstChunkCode, 1, firstChunk,
+                           firstChunkLength) != 0)
+    {
+      Serial.println("[LORA FILE] ACK UART seq=1 absent; reprise A+seq=1");
+      continue;
+    }
+    Serial.printf("[LORA FILE] TX %c seq=1 apres ACK radio A\n\r",
+                  firstChunkCode);
+
+    const uint8_t appAck = waitForHeaderAppAck();
+    if (appAck == 'K')
+    {
+      Serial.printf("[LORA FILE] ACK applicatif YK seq=0 recu apres %lu ms\n\r",
+                    (unsigned long)(millis() - startTxTick));
+      source.close();
+      Serial.println("[LORA FILE] Validation A+seq=1 terminee; chunks suivants non envoyes");
+      return true;
+    }
+    if (appAck == 'E')
+    {
+      source.close();
+      Serial.println("[LORA FILE] Erreur applicative distante pour A seq=0");
+      return false;
+    }
+    Serial.printf("[LORA FILE] ACK applicatif YK seq=0 absent/refuse; reprise A+seq=1 apres %lu ms\n\r",
+                  (unsigned long)(millis() - startTxTick));
+  }
+  source.close();
+  Serial.printf("[LORA FILE] Echec validation A+seq=1 apres %lu ms\n\r",
+                (unsigned long)(millis() - startTxTick));
+  return false;
+  }
+#endif
   if (log_detail>=3) Serial.printf("Entete long:%i\n\r", startBodyLength);
-  sendTransferPacket(kDestination, 'A', 0, startBody, startBodyLength);
+  const uint32_t startTxTick = millis();
+  Serial.printf("[LORA FILE] TX A seq=0 debut t=%lu ms\n\r",
+                (unsigned long)startTxTick);
+  uint8_t startSendResult =
+      sendTransferPacket(kDestination, 'A', 0, startBody, startBodyLength);
 
   bool startAcknowledged = false;
   uint8_t startAttempts = 1;
@@ -505,8 +660,8 @@ static bool sendFile(const char *sourcePath)
   while (!startAcknowledged && startAttempts <= kMaxAttempts)
   {
     const uint32_t started = millis();
-    bool retry = false;
-    while ((uint32_t)(millis() - started) < kAckTimeoutMs)
+    bool retry = startSendResult != 0;
+    while (!retry && (uint32_t)(millis() - started) < kStartAckTimeoutMs)
     {
       TransferAck ack;
       if (xQueueReceive(txAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE ||
@@ -515,16 +670,23 @@ static bool sendFile(const char *sourcePath)
       if (ack.code == 'K')
       {
         startAcknowledged = true;
+        Serial.printf("[LORA FILE] ACK YK seq=0 apres %lu ms (%u tentative(s))\n\r",
+                      (unsigned long)(millis() - startTxTick),
+                      (unsigned)startAttempts);
         break;
       }
       if (ack.code == 'E')
       {
+        Serial.printf("[LORA FILE] ACK YE seq=0 apres %lu ms\n\r",
+                      (unsigned long)(millis() - startTxTick));
         source.close();
         Serial.println("[LORA FILE] Erreur SD distante a l'initialisation");
         return false;
       }
       if (ack.code == 'N')
       {
+        Serial.printf("[LORA FILE] ACK YN seq=0 apres %lu ms\n\r",
+                      (unsigned long)(millis() - startTxTick));
         retry = true;
         break;
       }
@@ -533,19 +695,26 @@ static bool sendFile(const char *sourcePath)
       break;
     if (startAttempts == kMaxAttempts)
       break;
-    if (retry || (uint32_t)(millis() - started) >= kAckTimeoutMs)
+    if (retry || (uint32_t)(millis() - started) >= kStartAckTimeoutMs)
     {
       const uint32_t elapsed = millis() - lastSend;
       if (elapsed < kMinimumSendGapMs)
         vTaskDelay(pdMS_TO_TICKS(kMinimumSendGapMs - elapsed));
       if (log_detail>=3) Serial.printf("Ré-Essai Entete N°%i\n\r", startAttempts);
-      sendTransferPacket(kDestination, 'A', 0, startBody, startBodyLength);
+      Serial.printf("[LORA FILE] Nouveau TX A seq=0 tentative %u apres %lu ms\n\r",
+                    (unsigned)(startAttempts + 1),
+                    (unsigned long)(millis() - startTxTick));
+      startSendResult =
+          sendTransferPacket(kDestination, 'A', 0, startBody, startBodyLength);
       ++startAttempts;
       lastSend = millis();
     }
   }
   if (!startAcknowledged)
   {
+    Serial.printf("[LORA FILE] Timeout A seq=0 apres %lu ms (%u tentative(s))\n\r",
+                  (unsigned long)(millis() - startTxTick),
+                  (unsigned)startAttempts);
     source.close();
     Serial.println("[LORA FILE] Aucun ACK pour l'entete");
     return false;
@@ -675,7 +844,7 @@ static bool sendFile(const char *sourcePath)
                              chunk.data, chunk.length);
       ++chunk.attempts;
       chunk.sent = true;
-      chunk.status = 0;
+      chunk.status = sendResult == 0 ? 0 : 2;
       chunk.lastSent = millis();
       lastDataSend = chunk.lastSent;
       hasDataSend = true;
@@ -804,7 +973,28 @@ bool traitement_fichier_lora(St_Message_t *message)
 
   uint8_t *bytes = reinterpret_cast<uint8_t *>(message->msg);
   const uint16_t wireLength = message->longueur - 1;
-  if ((bytes[0] & 0x80) == 0 || wireLength < 4 || bytes[2] != 'Y')
+  if ((bytes[0] & 0x80) == 0 || wireLength < 4)
+    return false;
+
+  if ((bytes[2] == 'A') && (wireLength == 8) &&
+      (bytes[3] == 'C') &&
+      ((bytes[4] == 'A') || (bytes[4] == 'B') || (bytes[4] == 'C')))
+  {
+#if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
+    if ((bytes[7] == 'K' || bytes[7] == 'N' || bytes[7] == 'R') &&
+        txLocalAckQueue != NULL)
+    {
+      LocalTransferAck ack = {
+          static_cast<uint16_t>((bytes[5] << 8) | bytes[6]),
+          bytes[4],
+          bytes[7]};
+      xQueueSend(txLocalAckQueue, &ack, 0);
+    }
+#endif
+    return true;
+  }
+
+  if (bytes[2] != 'Y')
     return false;
 
   const uint8_t code = bytes[3];
