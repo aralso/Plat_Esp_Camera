@@ -4,6 +4,13 @@
 
 #include <stddef.h>  // for size_t
 
+//----------    CONFIGURATION  ---------------------------
+
+//#define END_NODE // Si non defini : il s'agit de la gateway
+
+//-------------------------------------------------------
+
+
 #ifdef __cplusplus
   #include <Arduino.h>  // for IPAddress, String types
   // TODO surv web: decommenter ces déclarations lors de la réactivation du contrôle HTTP.
@@ -84,7 +91,6 @@
 #define SDCARD
 //#define Temp_int_DHT22
 
-#define END_NODE // Si non defini : il s'agit de la gateway
 
 #ifdef END_NODE
   // Device address identifier used in filenames (single letter or short string)

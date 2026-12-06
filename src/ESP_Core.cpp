@@ -1324,7 +1324,7 @@ void taskHandler(void *parameter) {
                         const bool binaryFrame =
                             (messageLength > 0) &&
                             ((((uint8_t)uartMsg.msg[0] & 0x80) != 0));
-                        if (log_detail>=3) 
+                        if (log_detail>=5) 
                         {
                           Serial.printf("Message UART (%d octets) : ", uartMsg.longueur);
                           for (uint16_t i = 0; i < messageLength && i < MSG_SIZE; i++) {
@@ -1351,7 +1351,7 @@ void taskHandler(void *parameter) {
                   // 1-12  1-12:48
                   St_Message_t uartMsg1;
                   while (xQueueReceive(QueueUart1, &uartMsg1, 0) == pdTRUE) {
-                    if (log_detail>=2)
+                    if (log_detail>=5)
                     {
                       Serial.printf("Message UART1 (%d octets) : ", uartMsg1.longueur);
                       uint16_t messageLength = uartMsg1.longueur ? uartMsg1.longueur - 1 : 0;
@@ -2405,9 +2405,11 @@ void setup()
     eventQueue = xQueueCreate(50, sizeof(systeme_eve_t));
     if (eventQueue == NULL) Serial.println("[INIT] erreur creation eventQueue");
 
+    // ce timer déclenche checkRootAvailability-) qui fait un get vers 127.0.0.1
+    // qui entre dans la route '/'   // 1m30 ou 5min
      rootAvailabilityTimer = xTimerCreate(
         "HttpRoot",
-        pdMS_TO_TICKS(90000),
+        pdMS_TO_TICKS(300000),
         pdTRUE,
         NULL,
         rootAvailabilityTimerCallback);
@@ -5547,6 +5549,73 @@ void traitement_rx(St_Message_t& mess)
               messag[3] = '3';
               messag[1] = 2;
 							reponse_mess_bin(message_in, messag);  // binaire
+        }
+        if ((message_in[3] == '5') && (message_in[4] == 'R'))
+        {
+          uint8_t commandLength = longueur_m;
+          if (commandLength &&
+              ((message_in[commandLength - 1] == '\r') ||
+               (message_in[commandLength - 1] == '\n') ||
+               (message_in[commandLength - 1] == '\0')))
+            --commandLength;
+
+          if (commandLength != 9 ||
+              message_in[5] < '0' || message_in[5] > '9' ||
+              message_in[6] < '0' || message_in[6] > '9' ||
+              message_in[7] < '0' || message_in[7] > '9' ||
+              message_in[8] < '0' || message_in[8] > '9')
+          {
+            reponse_mess_ASC(message_in, "%cT5R:ERR format",
+                             message_in[1] & 0x7F);
+          }
+          else
+          {
+            const uint8_t frameCount = message_in[5] - '0';
+            const uint16_t payloadLength =
+                (uint16_t)(message_in[6] - '0') * 100U +
+                (uint16_t)(message_in[7] - '0') * 10U +
+                (uint16_t)(message_in[8] - '0');
+
+            if ((payloadLength < 2) || (payloadLength > 106))
+            {
+              reponse_mess_ASC(message_in, "%cT5R:ERR taille 002-106",
+                               message_in[1] & 0x7F);
+            }
+            else
+            {
+              uint8_t packet[MSG_SIZE] = {};
+              packet[0] = UART_ADDRESS_STM32;
+              packet[1] = (uint8_t)payloadLength;
+              uint8_t sentCount = 0;
+              uint8_t sendStatus = 0;
+
+              for (uint8_t frame = 0; frame < frameCount; ++frame)
+              {
+                packet[2] = 'T';
+                packet[3] = 'U';
+                for (uint16_t i = 2; i < payloadLength; ++i)
+                  packet[2 + i] = (uint8_t)random(0, 256);
+
+                sendStatus = envoie_mess_bin_source(
+                    packet, protocolLocalAddress());
+                if (sendStatus != 0)
+                  break;
+                ++sentCount;
+
+                if (frame + 1 < frameCount)
+                  vTaskDelay(pdMS_TO_TICKS(20));
+              }
+
+              if (sendStatus == 0)
+                reponse_mess_ASC(message_in, "%cT5R:%u/%u %uB OK",
+                                 message_in[1] & 0x7F, sentCount, frameCount,
+                                 (unsigned)payloadLength);
+              else
+                reponse_mess_ASC(message_in, "%cT5R:%u/%u ERR%u",
+                                 message_in[1] & 0x7F, sentCount, frameCount,
+                                 sendStatus);
+            }
+          }
         }
       }
 
