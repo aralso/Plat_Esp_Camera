@@ -353,6 +353,10 @@ uint8_t envoie_mess_bin(uint8_t* mess);
 uint8_t envoie_mess_bin_source(uint8_t* mess, uint8_t emitter);
 bool traitement_fichier_lora(St_Message_t* mess);
 void demarrer_envoi_fichier_lora();
+uint8_t annuler_reception_fichier_lora(uint8_t source);
+uint8_t obtenir_infos_transfert_fichier_lora(uint8_t* source,
+                                              uint32_t* taille_totale,
+                                              uint32_t* taille_recue);
 void traiter_reception_fichier_lora_event(const char *finalPath);
 void maj_etat_chaudiere_delai(uint8_t delai);
 void modif_timer_cycle(void);

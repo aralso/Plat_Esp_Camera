@@ -21,6 +21,7 @@ static const uint32_t kAckTimeoutMs = 25000;
 static const uint32_t kFinalCommitPollIntervalMs = 1000;
 static const uint32_t kStartAckTimeoutMs = 10000;
 static const uint32_t kHeaderAppAckTimeoutMs = 20000;
+static const uint32_t kRxChunkInactivityTimeoutMs = 30000;
 static const uint32_t kMinimumSendGapMs = 20;
 #if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
 static const uint32_t kLocalAckTimeoutMs = 1000;
@@ -74,20 +75,42 @@ static QueueHandle_t rxWakeQueue = NULL;
 static SemaphoreHandle_t rxMutex = NULL;
 static TaskHandle_t rxWriterTask = NULL;
 static bool txRunning = false;
+static bool txCancelRequested = false;
 static char txRequestedPath[80] = {};
 static portMUX_TYPE txCommitMux = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t txFinalSequence = 0;
 static bool txCommitReceived = false;
 
+static bool txCancellationRequested()
+{
+  portENTER_CRITICAL(&txCommitMux);
+  const bool requested = txCancelRequested;
+  portEXIT_CRITICAL(&txCommitMux);
+  return requested;
+}
+
+static bool requestTxCancellation()
+{
+  portENTER_CRITICAL(&txCommitMux);
+  const bool active = txRunning;
+  if (active)
+    txCancelRequested = true;
+  portEXIT_CRITICAL(&txCommitMux);
+  return active;
+}
+
 // L'ecriture SD peut etre asynchrone; ces champs protegent son cycle de vie.
 static bool rxActive = false;
 static bool rxFinalizing = false;
+static bool rxAbortRequested = false;
+static bool rxWriterBusy = false;
 static uint8_t rxSource = 0;
 static uint16_t rxExpectedSequence = 1;
 static uint16_t rxFinalSequence = 0;
 static uint32_t rxExpectedSize = 0;
 static uint32_t rxWrittenSize = 0;
 static uint32_t rxLastHeaderAt = 0;
+static uint32_t rxLastChunkAt = 0;
 static uint32_t rxSequenceRetransmissions = 0;
 static char rxBasename[kMaxBasename + 1] = {};
 static char rxTargetPath[80] = {};
@@ -97,6 +120,113 @@ static RxChunk rxChunks[kWindowSize] = {};
 static bool rxCompleted = false;
 static uint8_t rxCompletedSource = 0;
 static uint16_t rxCompletedFinalSequence = 0;
+
+enum RxAbortResult : uint8_t
+{
+  RX_ABORT_NOT_NEEDED,
+  RX_ABORT_COMPLETED,
+  RX_ABORT_FAILED
+};
+
+static RxAbortResult abandonRxTransfer(bool onlyIfInactive,
+                                       int16_t expectedSource = -1)
+{
+  for (;;)
+  {
+    if (rxMutex == NULL ||
+        xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+      return RX_ABORT_FAILED;
+
+    if (!rxActive)
+    {
+      xSemaphoreGive(rxMutex);
+      return RX_ABORT_NOT_NEEDED;
+    }
+    if (expectedSource >= 0 &&
+        rxSource != static_cast<uint8_t>(expectedSource))
+    {
+      xSemaphoreGive(rxMutex);
+      return RX_ABORT_NOT_NEEDED;
+    }
+
+    if (onlyIfInactive &&
+        (rxFinalizing || rxAbortRequested ||
+         (uint32_t)(millis() - rxLastChunkAt) <
+             kRxChunkInactivityTimeoutMs))
+    {
+      xSemaphoreGive(rxMutex);
+      return RX_ABORT_NOT_NEEDED;
+    }
+
+    if (rxFinalizing)
+    {
+      xSemaphoreGive(rxMutex);
+      if (onlyIfInactive)
+        return RX_ABORT_NOT_NEEDED;
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+
+    rxAbortRequested = true;
+    if (rxWriterBusy)
+    {
+      xSemaphoreGive(rxMutex);
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+
+    rxFinalizing = true;
+    char temporaryPath[sizeof(rxTemporaryPath)] = {};
+    strncpy(temporaryPath, rxTemporaryPath, sizeof(temporaryPath) - 1);
+    xSemaphoreGive(rxMutex);
+
+    rxFile.close();
+    bool temporaryRemoved = true;
+    if (temporaryPath[0] != '\0' && SD_MMC.exists(temporaryPath) &&
+        !SD_MMC.remove(temporaryPath))
+    {
+      Serial.printf("[LORA FILE] Suppression du transfert incomplet impossible: %s\n\r",
+                    temporaryPath);
+      temporaryRemoved = false;
+    }
+
+    if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+      return RX_ABORT_FAILED;
+
+    if (!temporaryRemoved)
+    {
+      rxFinalizing = false;
+      xSemaphoreGive(rxMutex);
+      return RX_ABORT_FAILED;
+    }
+
+    rxActive = false;
+    rxFinalizing = false;
+    rxAbortRequested = false;
+    rxWriterBusy = false;
+    rxSource = 0;
+    rxExpectedSequence = 1;
+    rxFinalSequence = 0;
+    rxExpectedSize = 0;
+    rxWrittenSize = 0;
+    rxLastHeaderAt = 0;
+    rxLastChunkAt = 0;
+    rxSequenceRetransmissions = 0;
+    rxBasename[0] = '\0';
+    rxTargetPath[0] = '\0';
+    rxTemporaryPath[0] = '\0';
+    rxCompleted = false;
+    rxCompletedSource = 0;
+    rxCompletedFinalSequence = 0;
+    for (uint8_t i = 0; i < kWindowSize; ++i)
+      rxChunks[i].used = false;
+    xSemaphoreGive(rxMutex);
+
+    Serial.printf("[LORA FILE] Transfert precedent abandonne, temporaire supprime: %s\n\r",
+                  temporaryPath);
+    return RX_ABORT_COMPLETED;
+  }
+}
 
 static bool safeBasename(const char *name, size_t length)
 {
@@ -163,8 +293,8 @@ static uint8_t transferAckEmitter()
 #endif
 }
 
-static void sendTransferReply(uint8_t destination, uint8_t code,
-                              uint16_t sequence)
+static uint8_t sendTransferReply(uint8_t destination, uint8_t code,
+                                 uint16_t sequence)
 {
   // Une reponse applicative est une trame Y avec code et sequence, pas l'ACK radio.
   uint8_t message[MSG_SIZE] = {};
@@ -176,12 +306,14 @@ static void sendTransferReply(uint8_t destination, uint8_t code,
   message[5] = static_cast<char>(sequence & 0xFF);
 
   const uint8_t emitter = transferAckEmitter();
-  if (envoie_mess_bin_source(message, emitter) != 0)
+  const uint8_t result = envoie_mess_bin_source(message, emitter);
+  if (result != 0)
     Serial.printf("[LORA FILE] Echec envoi %c seq=%u vers %c\n\r",
                   code, sequence, destination);
   else if (log_detail >= 4)
     Serial.printf("[LORA FILE] Reponse %c seq=%u envoyee vers %c (emetteur 0x%02X)\n\r",
                   code, sequence, destination, emitter);
+  return result;
 }
 
 static uint8_t sendTransferPacket(uint8_t destination, uint8_t code,
@@ -249,6 +381,8 @@ static bool waitForHeaderRadioAck()
   const uint32_t started = millis();
   while ((uint32_t)(millis() - started) < kStartAckTimeoutMs)
   {
+    if (txCancellationRequested())
+      return false;
     LocalTransferAck ack;
     if (xQueueReceive(txLocalAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE)
       continue;
@@ -267,6 +401,8 @@ static uint8_t waitForHeaderAppAck()
   const uint32_t started = millis();
   while ((uint32_t)(millis() - started) < kHeaderAppAckTimeoutMs)
   {
+    if (txCancellationRequested())
+      return 'X';
     TransferAck ack;
     if (xQueueReceive(txAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE ||
         ack.sequence != 0)
@@ -295,7 +431,25 @@ static bool ensureRxWriter()
         for (;;)
         {
           // Un reveil peut couvrir plusieurs chunks: vider les slots consecutifs.
-          xQueueReceive(rxWakeQueue, &wake, portMAX_DELAY);
+          if (xQueueReceive(rxWakeQueue, &wake,
+                            pdMS_TO_TICKS(1000)) != pdTRUE)
+          {
+            bool timedOut = false;
+            if (xSemaphoreTake(rxMutex, portMAX_DELAY) == pdTRUE)
+            {
+              timedOut = rxActive && !rxFinalizing && !rxAbortRequested &&
+                  (uint32_t)(millis() - rxLastChunkAt) >=
+                      kRxChunkInactivityTimeoutMs;
+              xSemaphoreGive(rxMutex);
+            }
+            if (timedOut)
+            {
+              Serial.println("[LORA FILE] Timeout: aucun paquet du transfert recu depuis 30 s");
+              if (abandonRxTransfer(true) == RX_ABORT_FAILED)
+                Serial.println("[LORA FILE] Echec abandon du transfert apres timeout");
+            }
+            continue;
+          }
           for (;;)
           {
             RxChunk chunk = {};
@@ -307,7 +461,7 @@ static bool ensureRxWriter()
             if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
               break;
             // La lecture du slot est protegee; l'ecriture SD se fait hors mutex.
-            if (rxActive && !rxFinalizing)
+            if (rxActive && !rxFinalizing && !rxAbortRequested)
             {
               // Le writer ne saute jamais un trou: seul le prochain numero est consommable.
               RxChunk &slot = rxChunks[rxExpectedSequence % kWindowSize];
@@ -318,6 +472,7 @@ static bool ensureRxWriter()
                 haveChunk = true;
                 source = rxSource;
                 sequence = slot.sequence;
+                rxWriterBusy = true;
               }
             }
             xSemaphoreGive(rxMutex);
@@ -328,18 +483,30 @@ static bool ensureRxWriter()
             if (written != chunk.length)
             {
               // Une ecriture partielle invalide le temporaire: ne pas publier un fichier tronque.
+              bool aborting = false;
               if (xSemaphoreTake(rxMutex, portMAX_DELAY) == pdTRUE)
               {
-                rxFinalizing = true;
+                rxWriterBusy = false;
+                aborting = rxAbortRequested;
+                if (!aborting)
+                  rxFinalizing = true;
                 source = rxSource;
                 xSemaphoreGive(rxMutex);
               }
+              if (aborting)
+                break;
               rxFile.close();
-              SD_MMC.remove(rxTemporaryPath);
+              if (SD_MMC.exists(rxTemporaryPath) &&
+                  !SD_MMC.remove(rxTemporaryPath))
+                Serial.printf("[LORA FILE] Suppression du temporaire impossible: %s\n\r",
+                              rxTemporaryPath);
               if (xSemaphoreTake(rxMutex, portMAX_DELAY) == pdTRUE)
               {
                 rxActive = false;
                 rxFinalizing = false;
+                rxAbortRequested = false;
+                rxWriterBusy = false;
+                rxLastChunkAt = 0;
                 for (uint8_t i = 0; i < kWindowSize; ++i)
                   rxChunks[i].used = false;
                 xSemaphoreGive(rxMutex);
@@ -351,6 +518,12 @@ static bool ensureRxWriter()
 
             if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
               break;
+            rxWriterBusy = false;
+            if (rxAbortRequested)
+            {
+              xSemaphoreGive(rxMutex);
+              break;
+            }
             RxChunk &slot = rxChunks[sequence % kWindowSize];
             slot.used = false;
             rxWrittenSize += chunk.length;
@@ -381,7 +554,12 @@ static bool ensureRxWriter()
                 finalized = false;
               }
               if (!finalized)
-                SD_MMC.remove(rxTemporaryPath);
+              {
+                if (SD_MMC.exists(rxTemporaryPath) &&
+                    !SD_MMC.remove(rxTemporaryPath))
+                  Serial.printf("[LORA FILE] Suppression du temporaire impossible: %s\n\r",
+                                rxTemporaryPath);
+              }
 
               char completedPath[sizeof(rxTargetPath)] = {};
               uint32_t completedSize = 0;
@@ -404,6 +582,9 @@ static bool ensureRxWriter()
                   rxSequenceRetransmissions = 0;
                 rxActive = false;
                 rxFinalizing = false;
+                rxAbortRequested = false;
+                rxWriterBusy = false;
+                rxLastChunkAt = 0;
                 for (uint8_t i = 0; i < kWindowSize; ++i)
                   rxChunks[i].used = false;
                 xSemaphoreGive(rxMutex);
@@ -425,10 +606,9 @@ static bool ensureRxWriter()
               event.type = EVENT_RECEPTION_FICHIER;
               event.data = completedSize;
               strncpy(event.path, completedPath, sizeof(event.path) - 1);
-              if (eventQueue == NULL ||
-                  xQueueSend(eventQueue, &event, portMAX_DELAY) != pdTRUE)
-                Serial.println("[LORA FILE] Evenement de reception non emis");
-              Serial.printf("[LORA FILE] Recu: %s (%lu octets), duree depuis dernier seq0=%lu ms, retransmissions seq=%lu\n\r",
+              if (eventQueue == NULL ||  xQueueSend(eventQueue, &event, portMAX_DELAY) != pdTRUE)
+                  Serial.println("[LORA FILE] Evenement de reception non emis");
+              Serial.printf("[LORA FILE] Recu: %s (%lu octets), duree=%lu ms, retransmissions=%lu\n\r",
                             completedPath, (unsigned long)completedSize,
                             (unsigned long)transferDurationMs,
                             (unsigned long)sequenceRetransmissions);
@@ -442,14 +622,6 @@ static bool ensureRxWriter()
     return false;
   }
   return true;
-}
-
-static bool sameRxTransfer(uint8_t source, const char *basename,
-                           uint32_t size)
-{
-  // Une retransmission de l'entete du meme fichier ne doit pas recreer le temporaire.
-  return rxActive && source == rxSource && size == rxExpectedSize &&
-         strcmp(basename, rxBasename) == 0;
 }
 
 static void processTxAcks(TxChunk *chunks, uint8_t &activeCount,
@@ -528,6 +700,8 @@ static bool waitForFinalCommit(TxChunk &finalChunk, uint32_t &lastDataSend)
   uint32_t lastPollAt = millis() - kFinalCommitPollIntervalMs;
   for (;;)
   {
+    if (txCancellationRequested())
+      return false;
     if (hasFinalCommit(finalChunk.sequence))
       return true;
 
@@ -557,12 +731,26 @@ static bool waitForFinalCommit(TxChunk &finalChunk, uint32_t &lastDataSend)
       if (gap < kMinimumSendGapMs)
         vTaskDelay(pdMS_TO_TICKS(kMinimumSendGapMs - gap));
 
+      const uint32_t chunkSendStartedAt = millis();
       Serial.printf("Last seq:%i code:%i lg:%i\n\r", finalChunk.sequence, finalChunk.code, finalChunk.length);
-      sendTransferPacket(kDestination, finalChunk.code,
-                         finalChunk.sequence, finalChunk.data,
-                         finalChunk.length);
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Debut envoi seq=%u code=%c tentative=%u\n\r",
+                      (unsigned long)chunkSendStartedAt,
+                      finalChunk.sequence, finalChunk.code,
+                      (unsigned)(finalChunk.attempts + 1));
+      const uint8_t sendResult =
+          sendTransferPacket(kDestination, finalChunk.code,
+                             finalChunk.sequence, finalChunk.data,
+                             finalChunk.length);
+      const uint32_t chunkSendFinishedAt = millis();
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Fin envoi seq=%u code=%c resultat_local=%u duree=%lu ms\n\r",
+                      (unsigned long)chunkSendFinishedAt,
+                      finalChunk.sequence, finalChunk.code,
+                      (unsigned)sendResult,
+                      (unsigned long)(chunkSendFinishedAt - chunkSendStartedAt));
       ++finalChunk.attempts;
-      finalChunk.lastSent = millis();
+      finalChunk.lastSent = chunkSendFinishedAt;
       lastDataSend = finalChunk.lastSent;
       retryRequested = false;
       continue;
@@ -701,7 +889,8 @@ static bool sendFile(const char *sourcePath)
   Serial.printf("[LORA FILE] Envoi fichier a %lu,%lus: %s\n\r",
                 (unsigned long)(startTxTick / 1000U),
                 (unsigned long)((startTxTick % 1000U) / 100U), basename);
-  for (uint8_t attempt = 1; attempt <= kMaxAttempts; ++attempt)
+  for (uint8_t attempt = 1;
+       attempt <= kMaxAttempts && !txCancellationRequested(); ++attempt)
   {
     startAttempts = attempt;
     if (attempt > 1 &&
@@ -732,18 +921,32 @@ static bool sendFile(const char *sourcePath)
       continue;
     }
 
-    if (sendTransferPacket(kDestination, firstChunkCode, 1,
-                           chunks[0].data, firstChunkLength) != 0)
+    const uint32_t firstChunkSendStartedAt = millis();
+    if (log_detail >= 4)
+      Serial.printf("[LORA FILE] t=%lu ms Debut envoi seq=1 code=%c tentative=%u\n\r",
+                    (unsigned long)firstChunkSendStartedAt, firstChunkCode,
+                    (unsigned)attempt);
+    const uint8_t firstChunkSendResult =
+        sendTransferPacket(kDestination, firstChunkCode, 1,
+                           chunks[0].data, firstChunkLength);
+    const uint32_t firstChunkSentAt = millis();
+    if (log_detail >= 4)
+      Serial.printf("[LORA FILE] t=%lu ms Fin envoi seq=1 code=%c resultat_local=%u duree=%lu ms\n\r",
+                    (unsigned long)firstChunkSentAt, firstChunkCode,
+                    (unsigned)firstChunkSendResult,
+                    (unsigned long)(firstChunkSentAt - firstChunkSendStartedAt));
+    if (firstChunkSendResult != 0)
     {
       Serial.printf("[LORA FILE] Envoi UART seq=1 refuse, tentative %u\n\r",
                     (unsigned)attempt);
       continue;
     }
-    const uint32_t firstChunkSentAt = millis();
     Serial.printf("[LORA FILE] TX %c seq=1 apres ACK radio A\n\r",
                   firstChunkCode);
 
     const uint8_t appAck = waitForHeaderAppAck();
+    if (txCancellationRequested())
+      break;
     if (appAck == 'K')
     {
       startAcknowledged = true;
@@ -795,11 +998,13 @@ static bool sendFile(const char *sourcePath)
   uint32_t lastSend = millis();
 
   // N demande une nouvelle tentative; E signale une erreur distante terminale.
-  while (!startAcknowledged && startAttempts <= kMaxAttempts)
+  while (!startAcknowledged && startAttempts <= kMaxAttempts &&
+         !txCancellationRequested())
   {
     const uint32_t started = millis();
     bool retry = startSendResult != 0;
-    while (!retry && (uint32_t)(millis() - started) < kStartAckTimeoutMs)
+    while (!retry && !txCancellationRequested() &&
+           (uint32_t)(millis() - started) < kStartAckTimeoutMs)
     {
       TransferAck ack;
       if (xQueueReceive(txAckQueue, &ack, pdMS_TO_TICKS(100)) != pdTRUE ||
@@ -853,6 +1058,12 @@ static bool sendFile(const char *sourcePath)
 
   if (!startAcknowledged)
   {
+    if (txCancellationRequested())
+    {
+      source.close();
+      Serial.println("[LORA FILE] Transfert annule avant le debut des donnees");
+      return false;
+    }
     Serial.printf("[LORA FILE] Echec ACK applicatif A seq=0 apres %lu ms (%u tentative(s))\n\r",
                   (unsigned long)(millis() - startTxTick),
                   (unsigned)startAttempts);
@@ -861,7 +1072,8 @@ static bool sendFile(const char *sourcePath)
   }
 
   // Deux slots permettent d'envoyer le prochain paquet qui transporte l'ACK precedent.
-  while (!failed && (scheduledBytes < fileSize || activeCount != 0))
+  while (!failed && !txCancellationRequested() &&
+         (scheduledBytes < fileSize || activeCount != 0))
   {
     // Traiter d'abord les retours accumules avant de choisir le prochain envoi.
     processTxAcks(chunks, activeCount, acknowledged, failed);
@@ -995,15 +1207,26 @@ static bool sendFile(const char *sourcePath)
         }
       }
 
-      if (log_detail>=4) Serial.printf("Envoi seq %i code:%i lg:%i\n\r", chunk.sequence, chunk.code, chunk.length);
+      const uint32_t chunkSendStartedAt = millis();
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Debut envoi seq=%u code=%c tentative=%u lg=%u\n\r",
+                      (unsigned long)chunkSendStartedAt, chunk.sequence,
+                      chunk.code, (unsigned)(chunk.attempts + 1),
+                      (unsigned)chunk.length);
       // Un echec local marque le chunk a retenter; seul K l'acquitte.
       const uint8_t sendResult =
           sendTransferPacket(kDestination, chunk.code, chunk.sequence,
                              chunk.data, chunk.length);
+      const uint32_t chunkSendFinishedAt = millis();
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Fin envoi seq=%u code=%c resultat_local=%u duree=%lu ms\n\r",
+                      (unsigned long)chunkSendFinishedAt, chunk.sequence,
+                      chunk.code, (unsigned)sendResult,
+                      (unsigned long)(chunkSendFinishedAt - chunkSendStartedAt));
       ++chunk.attempts;
       chunk.sent = true;
       chunk.status = sendResult == 0 ? 0 : 2;
-      chunk.lastSent = millis();
+      chunk.lastSent = chunkSendFinishedAt;
       lastDataSend = chunk.lastSent;
       hasDataSend = true;
       if (chunk.code == 'C')
@@ -1056,6 +1279,12 @@ static bool sendFile(const char *sourcePath)
 
   const uint32_t totalTransferMs = millis() - startTxTick;
   source.close();
+  if (txCancellationRequested())
+  {
+    Serial.printf("[LORA FILE] Transfert annule (%u segments ACK), duree totale=%lu ms\n\r",
+                  acknowledged, (unsigned long)totalTransferMs);
+    return false;
+  }
   if (failed)
     Serial.printf("[LORA FILE] Transfert incomplet (%u segments ACK), duree totale=%lu ms\n\r",
                   acknowledged, (unsigned long)totalTransferMs);
@@ -1087,13 +1316,64 @@ static void fileSenderTask(void *parameter)
 
 } // namespace
 
+uint8_t annuler_reception_fichier_lora(uint8_t source)
+{
+  source &= 0x7F;
+  if (rxMutex == NULL ||
+      xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+    return 1;
+  const bool activeForSource =
+      rxActive && !rxFinalizing && !rxAbortRequested &&
+      rxSource == source;
+  xSemaphoreGive(rxMutex);
+  if (!activeForSource)
+    return 1;
+
+  const RxAbortResult abortResult = abandonRxTransfer(false, source);
+  if (abortResult == RX_ABORT_NOT_NEEDED)
+    return 1;
+
+  // X is deferred by the STM32 and inserted in this node's next radio ACK.
+  const uint8_t sendResult = sendTransferReply(source, 'X', 0);
+  if (sendResult != 0)
+    return 2;
+  return abortResult == RX_ABORT_COMPLETED ? 0 : 3;
+}
+
+uint8_t obtenir_infos_transfert_fichier_lora(uint8_t *source,
+                                              uint32_t *taille_totale,
+                                              uint32_t *taille_recue)
+{
+  if (source == NULL || taille_totale == NULL || taille_recue == NULL)
+    return 2;
+  if (rxMutex == NULL)
+    return 1;
+  if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+    return 2;
+
+  if (!rxActive || rxAbortRequested)
+  {
+    xSemaphoreGive(rxMutex);
+    return 1;
+  }
+
+  *source = rxSource;
+  *taille_totale = rxExpectedSize;
+  *taille_recue = rxWrittenSize;
+  xSemaphoreGive(rxMutex);
+  return 0;
+}
+
 void demarrer_envoi_fichier_lora()
 {
   // Un seul transfert sortant a la fois: txRequestedPath et les files sont partagees.
   portENTER_CRITICAL(&txCommitMux);
   const bool alreadyRunning = txRunning;
   if (!alreadyRunning)
+  {
     txRunning = true;
+    txCancelRequested = false;
+  }
   portEXIT_CRITICAL(&txCommitMux);
   if (alreadyRunning)
   {
@@ -1170,9 +1450,10 @@ bool traitement_fichier_lora(St_Message_t *message)
 
   const uint8_t code = bytes[3];
   // A ouvre le transfert, B porte un chunk, C marque le dernier chunk;
-  // K/N/E/F sont les reponses applicatives correspondantes.
+  // K/N/E/F sont les reponses applicatives; X annule l'emission distante.
   if (code != 'A' && code != 'B' && code != 'C' && code != 'P' &&
-      code != 'K' && code != 'N' && code != 'E' && code != 'F')
+      code != 'K' && code != 'N' && code != 'E' && code != 'F' &&
+      code != 'X')
     return false;
 
   // Le bit haut de l'emetteur est un indicateur de routage, pas son adresse.
@@ -1191,6 +1472,11 @@ bool traitement_fichier_lora(St_Message_t *message)
   if (code == 'F')
   {
     // F confirme la finalisation SD; il clot le transfert sortant en cours.
+    #if defined(END_NODE)
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Reception ACK applicatif YF seq=%u\n\r",
+                      (unsigned long)millis(), sequence);
+    #endif
     portENTER_CRITICAL(&txCommitMux);
     if (txRunning && sequence == txFinalSequence)
       txCommitReceived = true;
@@ -1198,9 +1484,25 @@ bool traitement_fichier_lora(St_Message_t *message)
     return true;
   }
 
+  if (code == 'X')
+  {
+#ifdef END_NODE
+    if (requestTxCancellation())
+      Serial.println("[LORA FILE] Annulation distante du transfert demandee");
+    else
+      Serial.println("[LORA FILE] Annulation distante ignoree: aucun transfert actif");
+#endif
+    return true;
+  }
+
   if (code == 'K' || code == 'N' || code == 'E')
   {
     // Les ACK de chunks sont consommes par la tache d'envoi via txAckQueue.
+    #if defined(END_NODE)
+      if (log_detail >= 4)
+        Serial.printf("[LORA FILE] t=%lu ms Reception ACK applicatif Y%c seq=%u\n\r",
+                      (unsigned long)millis(), code, sequence);
+    #endif
     if (txAckQueue != NULL)
     {
       TransferAck ack = { sequence, code };
@@ -1277,26 +1579,24 @@ bool traitement_fichier_lora(St_Message_t *message)
       return true;
     }
 
-    if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+    for (;;)
     {
-      sendTransferReply(source, 'N', sequence);
-      return true;
-    }
-    // Un A retransmis pour le meme fichier est idempotent: confirmer sans reinitialiser.
-    if (sameRxTransfer(source, basename, fileSize))
-    {
-      rxLastHeaderAt = headerReceivedAt;
-      ++rxSequenceRetransmissions;
+      if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+      {
+        sendTransferReply(source, 'N', sequence);
+        return true;
+      }
+
+      // Tout A valide demarre une nouvelle reception, meme s'il est identique au precedent.
+      if (!rxActive)
+        break;
+
       xSemaphoreGive(rxMutex);
-      sendTransferReply(source, 'K', sequence);
-      return true;
-    }
-    // Un autre fichier ne peut pas remplacer un transfert encore actif.
-    if (rxActive)
-    {
-      xSemaphoreGive(rxMutex);
-      sendTransferReply(source, 'N', sequence);
-      return true;
+      if (abandonRxTransfer(false) == RX_ABORT_FAILED)
+      {
+        sendTransferReply(source, 'E', sequence);
+        return true;
+      }
     }
 
     // Creer l'arborescence avant le fichier temporaire, sans ecraser la cible.
@@ -1356,9 +1656,12 @@ bool traitement_fichier_lora(St_Message_t *message)
     rxExpectedSize = fileSize;
     rxWrittenSize = 0;
     rxLastHeaderAt = headerReceivedAt;
+    rxLastChunkAt = headerReceivedAt;
     rxSequenceRetransmissions = 0;
     rxFinalSequence = 0;
     rxFinalizing = false;
+    rxAbortRequested = false;
+    rxWriterBusy = false;
     rxActive = true;
     rxCompleted = false;
     memcpy(rxBasename, basename, sizeof(rxBasename));
@@ -1391,10 +1694,27 @@ bool traitement_fichier_lora(St_Message_t *message)
     sendTransferReply(source, duplicateFinal ? 'F' : 'N', sequence);
     return true;
   }
+  if (rxFinalizing || rxAbortRequested)
+  {
+    xSemaphoreGive(rxMutex);
+    sendTransferReply(source, 'N', sequence);
+    return true;
+  }
   if (source != rxSource || sequence == 0 ||
       payloadLength <= 4 || payloadLength > 4 + kChunkSize)
   {
     xSemaphoreGive(rxMutex);
+    sendTransferReply(source, 'N', sequence);
+    return true;
+  }
+
+  if ((uint32_t)(millis() - rxLastChunkAt) >=
+      kRxChunkInactivityTimeoutMs)
+  {
+    xSemaphoreGive(rxMutex);
+    Serial.println("[LORA FILE] Timeout: chunk recu apres 30 s d'inactivite; abandon");
+    if (abandonRxTransfer(true) == RX_ABORT_FAILED)
+      Serial.println("[LORA FILE] Echec abandon du transfert expire");
     sendTransferReply(source, 'N', sequence);
     return true;
   }
@@ -1422,6 +1742,7 @@ bool traitement_fichier_lora(St_Message_t *message)
   if (sequence < rxExpectedSequence)
   {
     ++rxSequenceRetransmissions;
+    rxLastChunkAt = millis();
     xSemaphoreGive(rxMutex);
     sendTransferReply(source, 'K', sequence);
     return true;
@@ -1444,14 +1765,10 @@ bool traitement_fichier_lora(St_Message_t *message)
         memcmp(slot.data, &bytes[6], dataLength) == 0;
     if (repeatedSequence)
       ++rxSequenceRetransmissions;
+    if (duplicate)
+      rxLastChunkAt = millis();
     xSemaphoreGive(rxMutex);
     sendTransferReply(source, duplicate ? 'K' : 'N', sequence);
-    return true;
-  }
-  if (rxFinalizing)
-  {
-    xSemaphoreGive(rxMutex);
-    sendTransferReply(source, 'N', sequence);
     return true;
   }
   // Marquer le dernier numero avant de reveiller le writer qui va le finaliser.
@@ -1462,7 +1779,14 @@ bool traitement_fichier_lora(St_Message_t *message)
   slot.code = code;
   slot.length = dataLength;
   memcpy(slot.data, &bytes[6], dataLength);
+  rxLastChunkAt = millis();
   xSemaphoreGive(rxMutex);
+
+#ifndef END_NODE
+  if ((log_detail >= 4) && ((sequence % 3U) == 0))
+    Serial.printf("[LORA FILE] t=%lu ms Chunk seq=%u accepte (%u octets)\n\r",
+                  (unsigned long)millis(), sequence, (unsigned)dataLength);
+#endif
 
   // Le writer drainera les chunks dans l'ordre, meme s'ils arrivent en avance.
   uint8_t wake = 1;

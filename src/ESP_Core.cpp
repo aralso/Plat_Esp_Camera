@@ -57,6 +57,7 @@ Messages reçus par l'esp32 :
 H:Heure/date : HLH, HLD, HLS, HEH, HED,HES
 V:Valeurs : VLFxx  VEFxx:yyy
 A:Actions : Axxx
+W:Webcam : WEZa : arret transfert de fichier
 */
 
 
@@ -5513,6 +5514,105 @@ void traitement_rx(St_Message_t& mess)
     //if (!traitement_fichier_lora(&mess) )
     if (!res)
     {
+
+      //-------------- WWWWWWWWWWWWw -------------------------
+
+      if ((longueur_m >= 5) && (message_in[2] == 'W') &&
+          (message_in[3] == 'L') && (message_in[4] == 'T'))
+      {
+        uint8_t commandLength = longueur_m;
+        while (commandLength > 0 &&
+               (message_in[commandLength - 1] == '\r' ||
+                message_in[commandLength - 1] == '\n' ||
+                message_in[commandLength - 1] == '\0'))
+          --commandLength;
+
+        if (commandLength != 6 || message_in[5] != 'r')
+        {
+          reponse_mess_ASC(message_in, "%cWLT :ERR format",
+                           message_in[1] & 0x7F);
+        }
+        else
+        {
+#ifdef ENVOI_LORA
+          uint8_t transferNode = 0;
+          uint32_t totalSize = 0;
+          uint32_t receivedSize = 0;
+          const uint8_t transferStatus =
+              obtenir_infos_transfert_fichier_lora(
+                  &transferNode, &totalSize, &receivedSize);
+#else
+          const uint8_t transferStatus = 1;
+#endif
+          if (transferStatus == 1)
+            reponse_mess_ASC(message_in, "%cWLT :aucun transfert",
+                             message_in[1] & 0x7F);
+          else if (transferStatus != 0)
+            reponse_mess_ASC(message_in, "%cWLT :ERR lecture",
+                             message_in[1] & 0x7F);
+          else
+          {
+            const uint32_t received =
+                (receivedSize > totalSize) ? totalSize : receivedSize;
+            const uint32_t sizeInTenthsOfKo =
+                static_cast<uint32_t>(
+                    (static_cast<uint64_t>(totalSize) + 50U) / 100U);
+            const uint32_t progress =
+                totalSize == 0
+                    ? 0
+                    : static_cast<uint32_t>(
+                          (static_cast<uint64_t>(received) * 100U) /
+                          totalSize);
+            reponse_mess_ASC(
+                message_in, "%cWLT :Node:%c %lu,%luko %lu%%",
+                message_in[1] & 0x7F, static_cast<char>(transferNode),
+                static_cast<unsigned long>(sizeInTenthsOfKo / 10U),
+                static_cast<unsigned long>(sizeInTenthsOfKo % 10U),
+                static_cast<unsigned long>(progress));
+          }
+        }
+        localDispatchDepth--;
+        return;
+      }
+
+      if ((longueur_m >= 5) && (message_in[2] == 'W') &&
+          (message_in[3] == 'E') && (message_in[4] == 'Z'))
+      {
+        uint8_t commandLength = longueur_m;
+        while (commandLength > 0 &&
+               (message_in[commandLength - 1] == '\r' ||
+                message_in[commandLength - 1] == '\n' ||
+                message_in[commandLength - 1] == '\0'))
+          --commandLength;
+
+        if (commandLength != 6 ||
+            message_in[5] < '!' || message_in[5] > '~')
+        {
+          reponse_mess_ASC(message_in, "%cWEZ:ERR format",
+                           message_in[1] & 0x7F);
+        }
+        else
+        {
+#ifdef ENVOI_LORA
+          const uint8_t cancelResult =
+              annuler_reception_fichier_lora(message_in[5] & 0x7F);
+#else
+          const uint8_t cancelResult = 1;
+#endif
+          if (cancelResult == 0)
+            reponse_mess_ASC(message_in, "%cWEZ%c:OK",
+                             message_in[1] & 0x7F, message_in[5]);
+          else if (cancelResult == 1)
+            reponse_mess_ASC(message_in, "%cWEZ%c:INACTIF",
+                             message_in[1] & 0x7F, message_in[5]);
+          else
+            reponse_mess_ASC(message_in, "%cWEZ%c:ERR annulation",
+                             message_in[1] & 0x7F, message_in[5]);
+        }
+        localDispatchDepth--;
+        return;
+      }
+
       // --------------   HHHHHHHHHHH  -------------------
 
       if (message_in[2] == 'H')  
