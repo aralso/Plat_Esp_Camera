@@ -978,7 +978,7 @@ static bool sendFile(const char *sourcePath)
       Serial.printf("[LORA FILE] ACK applicatif YE seq=0 apres %lu ms\n\r",
                     (unsigned long)(millis() - startTxTick));
       source.close();
-      Serial.println("[LORA FILE] Erreur SD distante a l'initialisation");
+      Serial.println("[LORA FILE] Rejet terminal distant, aucune nouvelle tentative");
       return false;
     }
     if (appAck == 'N')
@@ -1023,7 +1023,7 @@ static bool sendFile(const char *sourcePath)
         Serial.printf("[LORA FILE] ACK YE seq=0 apres %lu ms\n\r",
                       (unsigned long)(millis() - startTxTick));
         source.close();
-        Serial.println("[LORA FILE] Erreur SD distante a l'initialisation");
+        Serial.println("[LORA FILE] Rejet terminal distant, aucune nouvelle tentative");
         return false;
       }
       if (ack.code == 'N')
@@ -1537,6 +1537,25 @@ bool traitement_fichier_lora(St_Message_t *message)
       return true;
     }
 
+    if (rxMutex != NULL)
+    {
+      if (xSemaphoreTake(rxMutex, portMAX_DELAY) != pdTRUE)
+      {
+        sendTransferReply(source, 'N', sequence);
+        return true;
+      }
+      const bool anotherNodeActive = rxActive && rxSource != source;
+      const uint8_t activeSource = rxSource;
+      xSemaphoreGive(rxMutex);
+      if (anotherNodeActive)
+      {
+        Serial.printf("[LORA FILE] Entete seq=0 du node %c refusee: transfert du node %c deja actif\n\r",
+                      source, activeSource);
+        sendTransferReply(source, 'E', sequence);
+        return true;
+      }
+    }
+
     // Format du corps A: longueur du nom, taille 32 bits big-endian, puis nom.
     const uint8_t nameLength = bytes[6];
     const uint32_t fileSize =
@@ -1587,12 +1606,22 @@ bool traitement_fichier_lora(St_Message_t *message)
         return true;
       }
 
-      // Tout A valide demarre une nouvelle reception, meme s'il est identique au precedent.
+      // Une reprise du meme node remplace son transfert; un autre node est refuse.
       if (!rxActive)
         break;
 
+      if (rxSource != source)
+      {
+        const uint8_t activeSource = rxSource;
+        xSemaphoreGive(rxMutex);
+        Serial.printf("[LORA FILE] Entete seq=0 du node %c refusee: transfert du node %c deja actif\n\r",
+                      source, activeSource);
+        sendTransferReply(source, 'E', sequence);
+        return true;
+      }
+
       xSemaphoreGive(rxMutex);
-      if (abandonRxTransfer(false) == RX_ABORT_FAILED)
+      if (abandonRxTransfer(false, source) == RX_ABORT_FAILED)
       {
         sendTransferReply(source, 'E', sequence);
         return true;

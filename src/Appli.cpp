@@ -4,9 +4,7 @@
 16/11/2026:ajout surveillance capteur camera et site web
 18/11/2026:boot rapide, décalage init reseau, tables codes camera, Aj décalage framesize,
 TODO :
-envoi wifi fichier vers serveur : implémenter serveur
-envoi crunch uart vers serveur : faire stm32
-message uart avec date et ordre
+
 
 PIN ESP32 : Ecriture à l'endroit ESP32 S3 CAM (de haut en bas)
 gauche : reset, TX(43), Rx(44), 19(usb), 20(usb), 0, GND, 3V3
@@ -45,11 +43,14 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 extern WiFiClient client;
 extern Preferences preferences_nvs;  // Déclaration externe
 
-#ifdef END_NODE
+#ifdef END_NODE  // routage
   #ifdef ESP32_ATTACHED_TO_STM32   
   const UartRouteEntry uartRouteTable[] = {
     { UART_ADDRESS_STM32, UART_ADDRESS_STM32, UART_ROUTE_STM32 },
     { UART_ADDRESS_DEBUG, UART_ADDRESS_DEBUG, UART_ROUTE_DEBUG },
+    { 'H', 'H', ESPNOW_ROUTE },
+    { 'I', 'I', ESPNOW_ROUTE },
+    { 'J', 'J', ESPNOW_ROUTE },
     { 'A', 'Z', UART_ROUTE_STM32 },
     { 'a', 'z', UART_ROUTE_STM32 },
     { '3', '3', HTTP_ROUTE},
@@ -57,6 +58,9 @@ extern Preferences preferences_nvs;  // Déclaration externe
   };
   #else  // End Node independant
   const UartRouteEntry uartRouteTable[] = {  // Uart1-Debug : 1, Z   ESP:0,D,  Uart2-stm:A-z
+    { 'H', 'H', ESPNOW_ROUTE },
+    { 'I', 'I', ESPNOW_ROUTE },
+    { 'J', 'J', ESPNOW_ROUTE },
     { 'A', 'Y', UART_ROUTE_STM32 },
     { '2', '2', UART_ROUTE_STM32 },
     { '1', '1', UART_ROUTE_DEBUG },
@@ -70,6 +74,9 @@ extern Preferences preferences_nvs;  // Déclaration externe
     { '1', '1', UART_ROUTE_STM32 },
     { '2', '2', UART_ROUTE_DEBUG },
     { 'x', 'x', UART_ROUTE_DEBUG },
+    { 'H', 'H', ESPNOW_ROUTE },
+    { 'I', 'I', ESPNOW_ROUTE },
+    { 'J', 'J', ESPNOW_ROUTE },
     { 'A', 'w', UART_ROUTE_STM32 },
     { 'y', 'z', UART_ROUTE_STM32 },
     { '3', '3', HTTP_ROUTE},
@@ -1307,12 +1314,29 @@ void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
   if (log_detail>=4) Serial.printf("   Canal WiFi actuel: %d\n\r", current_channel);
   if (log_detail>=3)Serial.printf("   Taille recue: %d octets\n\r", len);
 
-  if (len > sizeof(Message_Struct)) {
-    Serial.println("⚠️ message trop long");
+  if ((len < 7) || (len > sizeof(Message_Struct)) ||
+      ((msg.destinataire & 0x80) == 0) ||
+      (msg.longueur < 4) || (msg.longueur > MAX_PAYLOAD + 4) ||
+      (len != static_cast<int>(msg.longueur) + 3)) {
+    Serial.println("[ESP-NOW RX] Message_Struct invalide");
     return;
   }
-  num_sequentiel = msg.num_seq;
-  uint8_t renvoi_ack=0;
+
+  #ifndef END_NODE
+    const bool localAck =
+        ((msg.destinataire & 0x7F) == My_Address) && (msg.code == 'K');
+    if (!localAck)
+    {
+      uint8_t node = 0;
+      if (conversion_node(msg.emetteur, &node) != 1)
+        Node[node].dernier_timestamp_reçu = Tick_6s;
+      else
+      {
+        Serial.printf("[ESP-NOW] Impossible d'enregistrer le node %c\n\r",
+                      msg.emetteur);
+      }
+    }
+  #endif
 
   if (log_detail>=1)
   {
@@ -1320,14 +1344,13 @@ void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
     for (uint8_t i = 0; i < len; i++) Serial.printf("%02X ", ((uint8_t*)&msg)[i]);
     Serial.println();
   }
-  if ((msg.destinataire & 0x7F) == My_Address)
-  {
-    if (log_detail>=3) Serial.printf("Message de gateway node:%c\n\r", msg.emetteur);
-    if ((msg.emetteur & 0x7F) == SERVER_ADD)
-    {
-      traitement_message_recu(msg);
-    }
-  }
+
+  St_Message_t protocolMessage = {};
+  // Message_Struct et le debut de St_Message_t.msg ont le meme ordre d'octets.
+  memcpy(protocolMessage.msg, &msg, len);
+  protocolMessage.longueur = len + 1;
+  protocolMessage.interface = ESPNOW_ROUTE;
+  traitement_rx(protocolMessage);
 }
 
 uint8_t enreg_valeur()

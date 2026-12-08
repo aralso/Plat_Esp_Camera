@@ -85,7 +85,7 @@
 
 //#define ENVOI_TEMP_HYGRO // Activer l'envoi des valeurs de température et d'humidité
 #define BTN_COUNT 1  // Nombre de boutons
-#define NB_CAPT 1
+#define NB_NODES 1
 
 
 #define SDCARD
@@ -125,7 +125,7 @@
 
 const uint8_t MAC_SERVEUR[] = {0xB0, 0xCB, 0xD8, 0xE9, 0x0C, 0x74};
 
-#define MAX_PAYLOAD 200
+#define MAX_PAYLOAD 120
 #define MAX_TEMP 30   // taille max autorisée pour l'envoi des temp/humid
 #define SERVER_ADD 'H'
 
@@ -145,7 +145,8 @@ uint8_t envoi_data(Message_Struct mess_esp, uint8_t node);
 #define NB_OCTETS_NODE_TX 5000  // Définir la taille du buffer de transmission vers la gateway
 
 typedef struct {
-  uint8_t Add_node;
+  uint8_t Add_node;  // adresse node
+  uint8_t type_node;  // 1:camera, 2:capt temp
   uint16_t nb_mess_recu;
   uint8_t Nstatut;  // bits0-1:00:inactif, 01:mode A(veille), 10:modeB(balise), 11:mode C 
   uint8_t mac_node[6];
@@ -158,7 +159,7 @@ typedef struct {
   uint8_t queue_tx[NB_OCTETS_NODE_TX];
 } S_Node;
 
-extern S_Node Node[1];
+extern S_Node Node[NB_NODES];
 
 // structure des paramètres 
 typedef enum ParamType {
@@ -300,7 +301,10 @@ extern int8_t last_rssi;
 
 // Structure d'un message uart
 #define MSG_SIZE 128
-
+#ifdef __cplusplus
+static_assert(sizeof(Message_Struct) <= MSG_SIZE - 1,
+              "Message_Struct ne tient pas dans St_Message_t");
+#endif
 
 typedef struct {
   char message[MSG_SIZE];
@@ -310,6 +314,7 @@ typedef struct {
 typedef struct {
   uint16_t longueur;  // longueur
   char msg[MSG_SIZE];
+  uint8_t interface;
 } St_Message_t;
 
 typedef struct {
@@ -361,6 +366,7 @@ void traiter_reception_fichier_lora_event(const char *finalPath);
 void maj_etat_chaudiere_delai(uint8_t delai);
 void modif_timer_cycle(void);
 void traitement_rx(St_Message_t& mess);
+uint8_t conversion_node(uint8_t emetteur, uint8_t *node);
 uint8_t requete_Get_appli(const char* var, float* valeur);
 #ifdef __cplusplus
 uint8_t requete_Set_appli(String param, float valf);
@@ -540,6 +546,7 @@ extern  uint16_t prolong_veille;
 extern float Tint, Text, Humid;
 
 extern uint16_t date_ac;
+extern uint32_t Tick_6s;
 extern uint8_t cpt_securite;
 extern uint8_t rtc_valid;  // 0:cold reset  1:reset apres deep sleep
 extern  uint16_t   cpt_cycle_batt;                   // Compteur cycles pour mesure batterie
