@@ -247,6 +247,7 @@ typedef struct mjpegw_context
     uint8_t* jpeg_data;
     uint32_t jpeg_size;
     uint32_t jpeg_capacity;
+    bool jpeg_write_failed;
 } mjpegw_context;
 
 
@@ -295,6 +296,9 @@ void debug_ctx(mjpegw_context* avi)
 //-----------------------------------------------------------------------------------------------------------------------------
 mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t height, uint32_t microsec_per_frame, uint8_t quality, uint8_t total_frames, mjpegw_mem_interface* mem)
 {
+    if (!filename || width == 0 || height == 0 || width > UINT32_MAX / height / 3U)
+        return NULL;
+
     mjpegw_context* ctx = NULL;
 
     // use user allocator or default
@@ -449,6 +453,13 @@ mjpegw_context* mjpegw_open(const char *filename, uint32_t width, uint32_t heigh
     ctx->jpeg_capacity = width*height*2;
     ctx->jpeg_data = (uint8_t*)ctx->mem.malloc_fn(ctx->jpeg_capacity, ctx->mem.user);
     ctx->jpeg_size = 0;
+    if (!ctx->jpeg_data)
+    {
+        ctx->mem.free_fn(ctx->idx, ctx->mem.user);
+        mjpeg_close(ctx->f);
+        ctx->mem.free_fn(ctx, ctx->mem.user);
+        return NULL;
+    }
 
     return ctx;
 }
@@ -458,9 +469,25 @@ void jpeg_write_func(void* context, void* data, int size)
 {
     mjpegw_context *ctx = (mjpegw_context*) context;
 
-    if ((ctx->jpeg_size + size) >= ctx->jpeg_capacity)
+    if (!ctx || !data || size <= 0 || ctx->jpeg_write_failed)
     {
-        uint32_t new_cap = ctx->jpeg_capacity * 2;
+        if (ctx) ctx->jpeg_write_failed = true;
+        return;
+    }
+
+    size_t required = (size_t)ctx->jpeg_size + (size_t)size;
+    if (required > ctx->jpeg_capacity)
+    {
+        uint32_t new_cap = ctx->jpeg_capacity;
+        while (new_cap < required)
+        {
+            if (new_cap > UINT32_MAX / 2)
+            {
+                ctx->jpeg_write_failed = true;
+                return;
+            }
+            new_cap *= 2;
+        }
         uint8_t* new_buf =
             (uint8_t*)ctx->mem.realloc_fn(
                 ctx->jpeg_data,
@@ -469,7 +496,10 @@ void jpeg_write_func(void* context, void* data, int size)
                 ctx->mem.user);
 
         if(!new_buf)
+        {
+            ctx->jpeg_write_failed = true;
             return; // ou gestion erreur
+        }
 
         ctx->jpeg_data = new_buf;
         ctx->jpeg_capacity = new_cap;
@@ -484,15 +514,21 @@ void jpeg_write_func(void* context, void* data, int size)
 
 //-----------------------------------------------------------------------------------------------------------------------------
 // Add a function that writes a RGB frame directly to the AVI
-void mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality)
+int mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality)
 {
+    if (!ctx || !ctx->f || !pixels)
+        return 0;
+
     ctx->jpeg_size = 0;
+    ctx->jpeg_write_failed = false;
 
     /* record requested quality into header struct (in-memory). If callers use mjpegw_set_quality
        the on-disk header will already be patched; this assignment keeps the context consistent */
     ctx->strh.quality = (uint32_t)quality;
 
-    tje_encode_with_func(jpeg_write_func, ctx, quality, ctx->width, ctx->height, 3, (const unsigned char*)pixels);
+    if (!tje_encode_with_func(jpeg_write_func, ctx, quality, ctx->width, ctx->height, 3, (const unsigned char*)pixels)
+        || ctx->jpeg_write_failed || ctx->jpeg_size == 0)
+        return 0;
     
     if(ctx->idx_count >= ctx->idx_capacity)
     {
@@ -500,7 +536,8 @@ void mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality
         idx1_entry* new_idx = (idx1_entry*)ctx->mem.realloc_fn(ctx->idx, sizeof(idx1_entry) * ctx->idx_capacity,
                                                   sizeof(idx1_entry) * new_capacity, ctx->mem.user);
 
-        assert(new_idx != NULL);
+        if (!new_idx)
+            return 0;
         ctx->idx = new_idx;
         ctx->idx_capacity = new_capacity;
     }
@@ -514,16 +551,19 @@ void mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality
 
     frame_chunk hdr = { .size = chunk_size };
     memcpy(hdr.id, "00dc", 4);
-    mjpeg_write(&hdr, sizeof(frame_chunk), 1, ctx->f);
+    if (mjpeg_write(&hdr, sizeof(frame_chunk), 1, ctx->f) != 1)
+        return 0;
     //ctx->f->write((uint8_t*)&hdr, sizeof(frame_chunk));
     
-    mjpeg_write(ctx->jpeg_data, 1, ctx->jpeg_size, ctx->f);
+    if (mjpeg_write(ctx->jpeg_data, 1, ctx->jpeg_size, ctx->f) != ctx->jpeg_size)
+        return 0;
     //ctx->f->write((uint8_t*)ctx->jpeg_data, ctx->jpeg_size);
 
     if (ctx->jpeg_size & 1)
     {
         uint8_t pad = 0;
-        mjpeg_write(&pad, 1, 1, ctx->f);
+        if (mjpeg_write(&pad, 1, 1, ctx->f) != 1)
+            return 0;
         //ctx->f->write(&pad, 1);
     }
 
@@ -545,6 +585,7 @@ void mjpegw_add_frame(mjpegw_context *ctx, const void* pixels, const int quality
     ctx->idx_count++;
 
     ctx->frame_count++;
+    return 1;
 }
 
 //-----------------------------------------------------------------------------------------------------------------------------
@@ -628,6 +669,9 @@ void mjpegw_close(mjpegw_context *ctx)
 {
     assert(ctx);
 
+    long frames_end_pos = mjpeg_tell(ctx->f);
+    assert(frames_end_pos != -1L);
+
     // patch frame count
     // Use idx_count (number of index entries actually written) as authoritative
     uint32_t final_frame_count = ctx->idx_count;
@@ -645,7 +689,7 @@ void mjpegw_close(mjpegw_context *ctx)
     //ctx->f->write((uint8_t*)&final_frame_count, sizeof(uint32_t));
 
     // write idx1 chunk
-    mjpeg_seek(ctx->f, 0, SEEK_END); 
+    mjpeg_seek(ctx->f, frames_end_pos, SEEK_SET);
     //ctx->f->seek(0, SEEK_END); 
     idx1_header idxh = {0};
     memcpy(idxh.id, "idx1", 4);
@@ -1618,14 +1662,16 @@ int tje_encode_with_func(tje_write_func* func,
         return 0;
     }
 
-    TJEState state = { 0 };
+    TJEState *state = (TJEState*)calloc(1, sizeof(TJEState));
+    if (!state)
+        return 0;
 
     uint8_t qt_factor = 1;
     switch(quality) {
     case 3:
         for ( int i = 0; i < 64; ++i ) {
-            state.qt_luma[i]   = 1;
-            state.qt_chroma[i] = 1;
+            state->qt_luma[i]   = 1;
+            state->qt_chroma[i] = 1;
         }
         break;
     case 2:
@@ -1633,13 +1679,13 @@ int tje_encode_with_func(tje_write_func* func,
          /* fall through */
     case 1:
         for ( int i = 0; i < 64; ++i ) {
-            state.qt_luma[i]   = tjei_default_qt_luma_from_spec[i] / qt_factor;
-            if (state.qt_luma[i] == 0) {
-                state.qt_luma[i] = 1;
+            state->qt_luma[i]   = tjei_default_qt_luma_from_spec[i] / qt_factor;
+            if (state->qt_luma[i] == 0) {
+                state->qt_luma[i] = 1;
             }
-            state.qt_chroma[i] = tjei_default_qt_chroma_from_paper[i] / qt_factor;
-            if (state.qt_chroma[i] == 0) {
-                state.qt_chroma[i] = 1;
+            state->qt_chroma[i] = tjei_default_qt_chroma_from_paper[i] / qt_factor;
+            if (state->qt_chroma[i] == 0) {
+                state->qt_chroma[i] = 1;
             }
         }
         break;
@@ -1653,12 +1699,13 @@ int tje_encode_with_func(tje_write_func* func,
     wc.context = context;
     wc.func = func;
 
-    state.write_context = wc;
+    state->write_context = wc;
 
 
-    tjei_huff_expand(&state);
+    tjei_huff_expand(state);
 
-    int result = tjei_encode_main(&state, src_data, width, height, num_components);
+    int result = tjei_encode_main(state, src_data, width, height, num_components);
+    free(state);
 
     return result;
 }

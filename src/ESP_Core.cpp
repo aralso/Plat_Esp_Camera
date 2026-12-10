@@ -45,7 +45,7 @@ Configuration des options de programmation :
 - partition : custom (pour permettre code>1,5MOctets)
 
 Messages recus :
-A:action
+A:
 V0/1x : pour node : reveil periodique chaque x secondes
 V2 : pour gateway : message periodique suite a reveil
 K:accusé reception
@@ -57,7 +57,8 @@ Messages reçus par l'esp32 :
 H:Heure/date : HLH, HLD, HLS, HEH, HED,HES
 N:Nodes : NLi (liste)
 V:Valeurs : VLFxx  VEFxx:yyy
-A:Actions : Axxx
+A:Actions : MEM(memoire) LOG(log) RS0/1/2 PG0/1/2 LTK TSK RES HTT NOW NVS
+   Pho, Vid, Tin
 W:Webcam : WEZa : arret transfert de fichier
 */
 
@@ -199,6 +200,7 @@ void setupRoutes_appli();
 uint8_t connectWiFiWithDiagnostic();
 static void testBoardGpioPins();
 void traitement_recalage_espnow(uint8_t node);
+void Capteur_message_recu(St_Message_t &msg);
 void traitement_message_recu_appli(Message_Struct &msg);
 void traitement_reveil_periodique();
 static void networkInitTask(void *parameter);
@@ -736,7 +738,7 @@ uint8_t requete_Get_String (uint8_t type, String var, char *valeur);
 uint8_t requete_SetReg(int param, float valeurf, uint8_t secu);
 uint8_t requete_SetRegM(uint8_t param, int valeur);
 uint8_t requete_Set_String(int param, const char *texte);
-uint8_t requete_Set_Action(const char *reg, const char *data);
+uint8_t requete_Set_Action(const char *reg, uint16_t data);
 uint16_t trouve_index (uint8_t page);
 uint8_t requete_GetReg(int reg, float *valeur);
 uint16_t trouve_indexG (uint8_t page);
@@ -954,9 +956,9 @@ static void queueUartFrame(const uint8_t *data, uint16_t length)
 
   St_Message_t mess = {};
   memcpy(mess.msg, data, length);
-  mess.msg[length] = '\0';
+  //mess.msg[length] = '\0';
   mess.longueur = length + 1;
-  mess.interface = UART_ROUTE_DEBUG;
+  //mess.interface = UART_ROUTE_DEBUG;
 
   if (xQueueSend(QueueUart, &mess, 0) != pdPASS)
   {
@@ -1086,9 +1088,9 @@ static void queueUart1Frame(const uint8_t *data, uint16_t length)
 
   St_Message_t mess = {};
   memcpy(mess.msg, data, length);
-  mess.msg[length] = '\0';
+  //mess.msg[length] = '\0';
   mess.longueur = length + 1;
-  mess.interface = UART_ROUTE_STM32;
+  //mess.interface = UART_ROUTE_STM32;
 
   if (xQueueSend(QueueUart1, &mess, 0) != pdPASS)
   {
@@ -1109,6 +1111,7 @@ static void queueUart1Frame(const uint8_t *data, uint16_t length)
   }
 }
 
+// Adresse locale .O si c'est un ESP sans adresse (attaché a un STM32)
 static uint8_t protocolLocalAddress()
 {
 #if defined(END_NODE) && defined(ESP32_ATTACHED_TO_STM32)
@@ -1120,6 +1123,8 @@ static uint8_t protocolLocalAddress()
 #endif
 }
 
+  // Retourne true si la destination est l'adresse locale du protocole
+  // ou l'adresse UART de l'ESP (0) ; retourne false dans les autres cas.
 static bool isLocalProtocolDestination(uint8_t destination)
 {
   destination &= 0x7F;
@@ -1321,17 +1326,17 @@ void taskHandler(void *parameter) {
 
                     if (force_stay_awake) {
                         wake_up_time = millis() + prolong_veille*1000; // Prolonger sur réception  message UART
-                        if (log_detail>=3) Serial.printf("Activite UART detectee : prolongation du delai de %is.\n\r", prolong_veille);
+                        if (log_detail>=5) Serial.printf("Activite UART detectee : prolongation du delai de %is.\n\r", prolong_veille);
                     }
 
                     St_Message_t uartMsg;
                     while (xQueueReceive(QueueUart, &uartMsg, 0) == pdTRUE) {
-                        const uint16_t messageLength =
-                            uartMsg.longueur ? uartMsg.longueur - 1 : 0;
+                        const uint16_t messageLength = uartMsg.longueur;
+                            //uartMsg.longueur ? uartMsg.longueur - 1 : 0;
                         const bool binaryFrame =
                             (messageLength > 0) &&
                             ((((uint8_t)uartMsg.msg[0] & 0x80) != 0));
-                        if (log_detail>=5) 
+                        if (log_detail>=2) 
                         {
                           Serial.printf("Message UART (%d octets) : ", uartMsg.longueur);
                           for (uint16_t i = 0; i < messageLength && i < MSG_SIZE; i++) {
@@ -1352,10 +1357,10 @@ void taskHandler(void *parameter) {
                   // 1-12  1-12:48
                   St_Message_t uartMsg1;
                   while (xQueueReceive(QueueUart1, &uartMsg1, 0) == pdTRUE) {
-                    if (log_detail>=5)
+                    if (log_detail>=2)
                     {
                       Serial.printf("Message UART1 (%d octets) : ", uartMsg1.longueur);
-                      uint16_t messageLength = uartMsg1.longueur ? uartMsg1.longueur - 1 : 0;
+                      uint16_t messageLength = uartMsg1.longueur; // ? uartMsg1.longueur - 1 : 0;
                       for (uint16_t i = 0; i < messageLength && i < MSG_SIZE; i++) {
                         if (((uint8_t)uartMsg1.msg[0] & 0x80) != 0)
                           Serial.printf("%02X ", (uint8_t)uartMsg1.msg[i]);
@@ -1435,6 +1440,7 @@ void taskHandler(void *parameter) {
                   }
 
                   case EVENT_PRISE_PHOTO: {
+                    //Serial.printf("debut photo");
                     uint8_t res = capture_photo_sd();
                     if (res)  photo_video_en_cours=0;
                     break;
@@ -3433,7 +3439,7 @@ uint8_t requete_Set(uint8_t type, const char* param, const char* valStr)
   }
   if (type==5)  // Action
   {
-    res = requete_Set_Action(param, valStr);
+    res = requete_Set_Action(param, int(valStr));
   }
   // type 1 SET
   if (type==1)  // set variable
@@ -3613,6 +3619,8 @@ uint8_t requete_Get_String (uint8_t type, String var, char *valeur)
 // 2:nouveau node ajouté
 uint8_t conversion_node(uint8_t emetteur, uint8_t *node)
 {
+  emetteur = emetteur & 0x7F;  // suppression bit 7
+
   // Implémentation de la conversion du nœud
   for (uint8_t i = 0; i < NB_NODES; i++) {
     if (Node[i].Add_node == emetteur) {
@@ -3709,30 +3717,66 @@ uint8_t envoi_mess_esp(const char *data, uint8_t emitter)
     return result == 7 ? 0 : result;
 }
 
+static bool extractNumeriquePrefix(const uint8_t* message, uint32_t maxValue,
+                                   uint32_t& result)
+{
+  result = 0;
+  if (message == nullptr)
+    return false;
+
+  uint32_t value = 0;
+  bool hasDigit = false;
+
+  for (size_t i = 0; message[i] != '\0'; ++i)
+  {
+    const uint8_t character = message[i];
+    if ((character < '0') || (character > '9'))
+      break;
+
+    const uint8_t digit = character - '0';
+    if (value > (maxValue - digit) / 10)
+      return false;
+
+    value = value * 10 + digit;
+    hasDigit = true;
+  }
+
+  if (!hasDigit)
+    return false;
+
+  result = value;
+  return true;
+}
+
+bool Extract_numerique(const uint8_t* message, uint8_t& value)
+{
+  uint32_t parsedValue = 0;
+  const bool decoded = extractNumeriquePrefix(message, 255, parsedValue);
+  value = decoded ? static_cast<uint8_t>(parsedValue) : 0;
+  return decoded;
+}
+
+bool Extract_numerique(const uint8_t* message, uint16_t& value)
+{
+  uint32_t parsedValue = 0;
+  const bool decoded = extractNumeriquePrefix(message, 65535, parsedValue);
+  value = decoded ? static_cast<uint16_t>(parsedValue) : 0;
+  return decoded;
+}
+
 // execution d'une action avec une valeur - type 5
-uint8_t requete_Set_Action(const char *reg, const char *data)
+uint8_t requete_Set_Action(const char *reg, uint16_t data)
 {
   uint8_t res = 1;
   uint8_t res2 = 1;
 
-  if (strcmp(reg, "MSG") == 0)
-  {
-    if (data == nullptr || data[0] == '\0')
-      return 2;
-
-    const size_t textLength = strlen(data);
-    if (textLength > MAX_PAYLOAD)
-      return 2;
-
-    envoi_mess_esp(data);
-  }
 
     // affichage des log
     if (strcmp(reg, "LOG") == 0)
     {
       res = 0;
       uint16_t nb_log=10;
-      nb_log = strtoul(data, NULL, 10);
+      nb_log = data; //strtoul(data, NULL, 10);
       if (nb_log>(MAX_DUMP/LOG_ENTRY_SIZE-3)) nb_log=MAX_DUMP/LOG_ENTRY_SIZE-3;
       readLastLogsBinary((uint8_t*)buffer_dmp, nb_log);
     }
@@ -3740,15 +3784,16 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
   if (cpt_securite)
   {
     // enregistrement d'un log
-    if (strcmp(reg, "LOGW") == 0)
+    if (strcmp(reg, "LOW") == 0)
     {
       res = 0;
-      uint8_t val1 =  strtoul(data, NULL, 10);
+      uint8_t val1 =  data; //strtoul(data, NULL, 10);
       writeLog('Z', 2, val1, 0, "Log");
+      strcpy(buffer_dmp, "OK");
     }
 
     // Test : log une erreur fictive
-    if (strcmp(reg, "LOG_E") == 0)
+    if (strcmp(reg, "LOE") == 0)
     {
       res=0;
       log_erreur(Code_erreur_depass_tab_status, 9, 0);
@@ -3759,14 +3804,16 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
     {
       res=0;
       printMemoryStatus();
+
     }
 
     // efface la memoire NVS
-    if (strcmp(reg, "RAZ_NVS") == 0)
+    if (strcmp(reg, "ZNV") == 0)
     {
       res=0;
       esp_err_t err = nvs_flash_erase();
       nvs_flash_init();
+      strcpy(buffer_dmp, "NVS erased");
       if (err == ESP_OK) {
         Serial.println("NVS erased successfully.");
       } else {
@@ -3812,7 +3859,7 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
 
 
     // redémarrage soft avec rtc=0
-    if (strcmp(reg, "RST0") == 0)
+    if (strcmp(reg, "RS0") == 0)
     {
       res=0;
       writeLog('S', 9, 0, 0, "Boot S");
@@ -3822,7 +3869,7 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
     }
 
     // redémarrage soft avec rtc=1
-    if (strcmp(reg, "RST1") == 0)
+    if (strcmp(reg, "RS1") == 0)
     {
       res=0;
       writeLog('S', 9, 0, 0, "Boot S");
@@ -3831,7 +3878,7 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
     }
 
     // plantage CPU
-    if (strcmp(reg, "RST2") == 0)
+    if (strcmp(reg, "RS2") == 0)
     {
       res=0;
       uint8_t var1=0;
@@ -3854,39 +3901,42 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
       passage_deep_sleep(sleep_time, 1);  // commande mise en veille VEI
     }
 
-    if (strcmp(reg, "PING0") == 0)
+    if (strcmp(reg, "PG0") == 0)
     {
       res=0;
       uint8_t err = testConnexionGoogle();
       delay(200);
-      Serial.printf("res google:%i\n\r",err);
+      snprintf(buffer_dmp, 20, "res google:%i", err);    
+      if (log_detail>=3) Serial.printf("res google:%i\n\r",err);
     }
 
-    if (strcmp(reg, "PING1") == 0)
+    if (strcmp(reg, "PG1") == 0)
     {
       res=0;
       uint8_t err = testHttpServerLocal();
       delay(200);
-      Serial.printf("res local:%i\n\r",err);
+      snprintf(buffer_dmp, 20, "res local:%i", err);    
+      if (log_detail>=3) Serial.printf("res local:%i\n\r",err);
     }
 
-    if (strcmp(reg, "PING2") == 0)
+    if (strcmp(reg, "PG2") == 0)
     {
       res=0;
       uint8_t etat = WiFi.status();
       delay(200);
-      Serial.printf("wifi status:%i\n\r",etat);
+      snprintf(buffer_dmp, 20, "wifi status:%i", etat);    
+      if (log_detail>=3) Serial.printf("wifi status:%i\n\r",etat);
     }
 
     // liste taches
-    if (strcmp(reg, "TASK") == 0)
+    if (strcmp(reg, "TSK") == 0)
     {
       res=0;
       dumpTasksInfo();
       delay(200);
     }
     // liste les taches
-    if (strcmp(reg, "VTASKS") == 0)
+    if (strcmp(reg, "LTK") == 0)
     {
       res=0;
       //vTaskList(buffer_dmp);
@@ -3894,35 +3944,38 @@ uint8_t requete_Set_Action(const char *reg, const char *data)
 
 
     // relance reseau wifi
-    if (strcmp(reg, "RESL") == 0)
+    if (strcmp(reg, "RES") == 0)
     {
       res=0;
       uint8_t err = reConnectWifi();
       delay(200);
+      snprintf(buffer_dmp, 20, "relance wifi :%i", err);    
       Serial.printf("relance wifi:%i\n\r",err);
     }
 
     // relance serveur http
-    if (strcmp(reg, "HTTPL") == 0)
+    if (strcmp(reg, "HTT") == 0)
     {
       res=0;
       server.end();  // sécuriser l'état précédent
       startWebServer();
       delay(200);
+      strcpy(buffer_dmp, "relance serveur web");
       Serial.printf("relance serveur web\n\r");
     }
 
     // relance serveur http
-    if (strcmp(reg, "E_NOW") == 0)
+    if (strcmp(reg, "NOW") == 0)
     {
       res=0;
       delay(200);
+      strcpy(buffer_dmp, "ok now");
       //Serial.printf("envoi esp_now T=20.2\n\r");
       delay(1000);
     }
 
         // print variables NVS
-    if (strcmp(reg, "P_NVS") == 0)
+    if (strcmp(reg, "NVS") == 0)
     {
       res=0;
       for (size_t i = 0; i < PARAMS_COUNT; ++i) {
@@ -4631,12 +4684,15 @@ void printMemoryStatus()
     size_t totalFree = esp_get_free_heap_size();
 
     snprintf(buffer_dmp, MAX_DUMP,
-              "Memoire interne:%u   contigu:%u  total:%u\r\n\r",
+              "Memoire interne:%u   contigu:%u  total:%u",
               (unsigned int)internalFree,
               (unsigned int)largestBlock,
               (unsigned int)totalFree);
-    Serial.printf("Memoire interne:%d   contigu:%d  total:%d \n\r", internalFree, largestBlock, totalFree );
-    delay(10);
+    if (log_detail>=3)
+    {
+      Serial.printf("Memoire interne:%d   contigu:%d  total:%d \n\r", internalFree, largestBlock, totalFree );
+      delay(10);
+    }
 }
 
 void activation_writelog()
@@ -4769,6 +4825,7 @@ uint8_t validIp(const char *stringIP, IPAddress *ip)
 // type 3 : registre modbus => read_modbus
 // type 4 : texte           =>  requete_Get_String  & requete_Get_String_appli
 // type 5(A) : action
+// type 6 : message vers ESP ou autre
 static bool parseSixDigits(const uint8_t *text, uint8_t values[6])
 {
   if ((text == NULL) || (values == NULL))
@@ -4880,6 +4937,7 @@ static bool setProtocolTimestamp(uint32_t timestamp)
 static const uint8_t LOCAL_DISPATCH_MAX_DEPTH = 2; // requete initiale + un message local genere
 static uint8_t localDispatchDepth = 0;
 
+// trouve la route pour le destinataire   0xFF sinon
 static uint8_t findUartRoute(uint8_t destination)
 {
   for (uint8_t i = 0; i < uartRouteTableCount; ++i)
@@ -4888,7 +4946,7 @@ static uint8_t findUartRoute(uint8_t destination)
         (destination <= uartRouteTable[i].last))
       return uartRouteTable[i].route;
   }
-  return 0xFF;
+  return 0;
 }
 
 static bool publishHttpProtocolReply(const uint8_t *frame, uint16_t frameLength)
@@ -5339,8 +5397,18 @@ void recep_message(char *messa) // recept_uart
       if (!err)  // pas d'erreur
       {
         if (log_detail>=4) Serial.printf("Action:%s %s\n\r", reg, data);
-        res = requete_Set_Action(reg, data);
-        if (log_detail>=4) Serial.printf(" %s\n\r", buffer_dmp);
+        uint16_t numericData = 0;
+        if (Extract_numerique(reinterpret_cast<const uint8_t *>(data),
+                               numericData))
+        {
+          res = requete_Set_Action(reg, numericData);
+          if (log_detail>=4) Serial.printf(" %s\n\r", buffer_dmp);
+        }
+        else
+        {
+          res = 1;
+          //Serial.printf("[ACTION] Valeur numerique invalide: %s\n\r", data);
+        }
       }
   }
   else  // message type 1 à 4
@@ -5480,7 +5548,7 @@ static bool traitementHeureDate(uint8_t *message_in, uint8_t messageLength) // m
       Serial.println("[TIME] Echec envoi reponse ASCII");
   };
 
-  if (log_detail>=3) Serial.printf("[TIME] traitementHeureDate: messageLength=%d\n\r", messageLength);
+  //if (log_detail>=3) Serial.printf("[TIME] traitementHeureDate: messageLength=%d\n\r", messageLength);
 
   const bool binaryFrame = (message_in[0] & 0x80) != 0;
   if ((messageLength < 6) || (message_in[2] != 'H'))
@@ -5576,26 +5644,32 @@ static bool traitementHeureDate(uint8_t *message_in, uint8_t messageLength) // m
 // long mess binaire : 7 -> DE3HLH => 6
 void traitement_rx(St_Message_t& mess)
 {
+  uint8_t *message_in = (uint8_t *)mess.msg;
   // La longueur declaree doit tenir dans le tampon de traitement.
-  if ((mess.longueur < 5) || (mess.longueur > MSG_SIZE))
+  if ((message_in==NULL) || (mess.longueur < 5) || (mess.longueur > MSG_SIZE))
     return;
 
-  uint8_t *message_in = (uint8_t *)mess.msg;
   const bool binaryFrame = (message_in[0] & 0x80) != 0;
   // Le bit fort distingue le binaire; les sept autres bits portent la destination.
   // Toutes les entrees incluent le NUL final dans longueur.
-  const uint8_t wireLength = mess.longueur - 1;
+
+
+  const uint8_t destination = message_in[0] & 0x7F;
+  const uint8_t local = isLocalProtocolDestination(destination);  // 0:indéfini 1:local
+  const uint8_t route = findUartRoute(destination); // 0:indéfini 1,2:uart 3:http 4:esp_now
+
 
   if (log_detail >= 3)
   {
     if (binaryFrame)
     {
-      Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur));
-      const uint8_t firstBytes = (wireLength < 3) ? wireLength : 3;
-      for (uint8_t i = 0; i < firstBytes; ++i)
+      Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur-1));
+      if (!local) Serial.printf("route=%i ", route);
+
+      for (uint8_t i = 0; i < 4; ++i)  // affichage 3 premiers Ascii
         { if (i!=2) Serial.write(message_in[i]); }
 
-      for (uint8_t i = 4; i < wireLength; ++i)
+      for (uint8_t i = 4; i < mess.longueur-1; ++i)
       {
         Serial.print(' ');
         if ((message_in[i] >= 0x20) && (message_in[i] <= 0x7E))
@@ -5607,20 +5681,20 @@ void traitement_rx(St_Message_t& mess)
     else
     {
       Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur));
-      Serial.write(message_in, wireLength);
+      if (!local) Serial.printf("route=%i ", route);
+      Serial.write(message_in, mess.longueur);
       Serial.println();
     }
   }
 
 
-  const uint8_t destination = message_in[0] & 0x7F;
+
   // Router la trame brute avant tout decodage pour ne pas modifier le message.
-  if ((!isLocalProtocolDestination(destination)) && (destination!='0'))
+  if ((!local) && (route))
   {
     const bool appendAsciiTerminator =
-        !binaryFrame && (wireLength == 0 || message_in[wireLength - 1] != '\r');
-    const uint8_t routeResult = writeRoutedProtocolFrame(
-        destination, message_in, wireLength, appendAsciiTerminator);
+        !binaryFrame && ( message_in[mess.longueur] != '\r');
+    const uint8_t routeResult = writeRoutedProtocolFrame(destination, message_in, mess.longueur, appendAsciiTerminator);
     if (routeResult != 0)
       Serial.printf("[UART ROUTE] Echec reroutage destination '%c': %u\n\r",
                     destination, static_cast<unsigned>(routeResult));
@@ -5629,12 +5703,12 @@ void traitement_rx(St_Message_t& mess)
 
 
   // Le decodage binaire pour traitement local : verif et décalage longueur
-  if (binaryFrame && !decodeBinaryProtocolFrame(&mess)
+  if (binaryFrame && !decodeBinaryProtocolFrame(&mess))
     return;
 
   message_in = (uint8_t *)mess.msg;
   const uint8_t longueur_m = mess.longueur;
-  if (isLocalProtocolDestination(destination))
+  if (local)
   {
     // Evite les boucles si une commande locale genere une autre commande locale.
     if (localDispatchDepth >= LOCAL_DISPATCH_MAX_DEPTH)
@@ -5645,30 +5719,63 @@ void traitement_rx(St_Message_t& mess)
 
     localDispatchDepth++;
     uint8_t res=0;
-    // Le transfert LoRa peut consommer le message avant le traitement protocolaire.
+    // Le transfert de fichier LoRa peut consommer le message avant le traitement protocolaire.
     #ifdef ENVOI_LORA
        // A pour Ack et Y pour message long
        res = traitement_fichier_lora(&mess) ;  // transfert de fichier - messages long
     #endif
-    //if (!traitement_fichier_lora(&mess) )
-    // Le parseur applicatif ne prend la main que si aucun transfert ne l'a traite.
+
+    // Le parseur applicatif ne prend la main que si aucun transfert de fichier ne l'a traite.
     if (!res)
     {
 
-      //recep_message(mess.msg); a transferer ici
+      // -----------------  AAAAAAAAA   --------------------  Actions
 
-      // ----------------   CCCCCCCCC   --------------------
+      // Format d'action : A + trigramme ASCII + valeur decimale.
+      if (message_in[2] == 'A')
+      {
+        // transfert du trigramme d'action vers reg
+        char reg[4] = {};
+        uint8_t validAction=true;
+
+        for (uint8_t i = 0; i < 3; ++i)
+        {
+          const uint8_t character = message_in[3 + i];
+          if ((character < 0x20) || (character > 0x7E))  validAction = false;
+          reg[i] = static_cast<char>(character);
+        }
+
+        // extraction du numerique à partir de la position 6
+        uint16_t data = 0;
+        Extract_numerique(message_in+6, data);
+
+        if (validAction)
+        {
+          if (log_detail >= 4)  Serial.printf("Action:%s data:%u\n\r", reg, static_cast<unsigned>(data));
+          buffer_dmp[0]=0;
+          res = requete_Set_Action(reg, data);
+          if (buffer_dmp[0])
+              reponse_mess_ASC(message_in, "%c%s", message_in[1] & 0x7F, buffer_dmp);
+          if (log_detail >= 4)  Serial.printf(" %s\n\r", buffer_dmp);
+        }
+        else
+        {
+          Serial.printf("[ACTION] mauvais format %i\n\r", validAction);
+        }
+      }
+
+      // ----------------   CCCCCCCCC   -------------------- Capteur
 
       if (message_in[2] == 'C')
       {
-        traitement_message_recu(&mess);
+        Capteur_message_recu(mess);
       }
 
-      // --------------   HHHHHHHHHHH  -------------------
+      // --------------   HHHHHHHHHHH  -------------------  Heure/date
 
       if (message_in[2] == 'H')
       {
-				if (log_detail>=3) Serial.printf("longueur traitee:%i\n\r", longueur_m);
+				//if (log_detail>=3) Serial.printf("longueur traitee:%i\n\r", longueur_m);
 
         traitementHeureDate(message_in, longueur_m); // Date et Heure HLH, HLD, HLS, HEH, HED, HES
       }
@@ -6856,7 +6963,8 @@ server.on("/verif", HTTP_GET, [](AsyncWebServerRequest *request){
       type = request->getParam("type")->value().toInt();
       reg = request->getParam("reg")->value();
       const char* reg_cstr = reg.c_str();
-      if (type == 6)
+
+      if (type == 6)   // type 6
       {
         if ((httpProtocolSemaphore == nullptr) ||
             (httpProtocolReplyQueue == nullptr))
@@ -6908,7 +7016,7 @@ server.on("/verif", HTTP_GET, [](AsyncWebServerRequest *request){
         context->message.msg[1] = '3';
         memcpy(&context->message.msg[2], reg_cstr + 1, bodyLength);
         context->message.msg[wireLength - 1] = '\r';
-        context->message.longueur = wireLength + 1;
+        context->message.longueur = wireLength;
 
         if (xTaskCreate(httpProtocolRequestTask, "HttpProtocol", 4096,
                         context, 1, nullptr) != pdPASS)
@@ -7915,22 +8023,6 @@ float absoluteHumidity(float temperature, float relativeHumidity)
          (273.15f + temperature);
 }
 
-// paramètres :
-// chaine : chaine de caractères ascii
-// type : 1 : uint8_t  2:uint16_t  3:int8_t 4:int16_t
-// nombre : variable résultat à retourner à la fonction appelante
-// output/return : 0:ok 1:erreur
-uint8_t extraction_mess(uint8_t* chaine, uint8_t type, uint16_t* nombre)
-{
-  uint8_t res=1;
-  // la chaine de caractères comprend plusieurs caractères ascii qui sont des nombres de 0 à 9, éventuellement débutant par un - pour les chiffres négatifs
-  // il faut parcourir chaque caractère, tant que c'est un nombre et calculer le nombre résultant
-  // au premier caractère non numérique, stopper le décompte et donner le résultat
-  // si il n'y a pas de caractère numérique, renvoyer une erreur
-  // si le nombre est trop grand pour rentrer dans le format type défini, renvoyer une erreur
-  // nota : le paramètre nombre est mal défini dans la fonction, car il peut être de format variable (en fonction du type) => à modifier
-  return res;
-}
 
 void traitement_reveil_periodique()
 {
@@ -7940,41 +8032,48 @@ void traitement_reveil_periodique()
 
 }
 
-void traitement_message_recu(Message_Struct &msg)
+void Capteur_message_recu(St_Message_t &msgE)
 {
-  Serial.printf("longueur:%i code1: %c code2:%c\n\r", msg.longueur, msg.code, msg.code2);
-  if ((msg.longueur < 4) || (msg.longueur > MAX_PAYLOAD + 4))
+  if ((msgE.longueur < 7) || (msgE.longueur > MSG_SIZE))
     return;
 
-  // si message A ou 1 à 5 => recep_message
-  if ((msg.code=='A') || (msg.code>='1') && (msg.code<='5'))
+  uint8_t code = msgE.msg[2];
+  uint8_t code2 = msgE.msg[3];
+  uint8_t num_seq = msgE.msg[4];
+  uint8_t statut = msgE.msg[5];
+
+
+  num_sequentiel = num_seq;
+  if (code == 'K')
+    return;
+
+  if (!(statut & 0b1000)) // demande d'ack => envoi ack
   {
-    char command[MAX_PAYLOAD + 3] = {};
-    const uint8_t commandLength = msg.longueur - 2;
-    memcpy(command, &msg.code, commandLength);
-    command[commandLength] = '\0';
-    recep_message(command);
+    envoi_ack(msgE);
   }
-  else
+
+  Serial.printf("Capteur lg:%i code1: %c code2:%c\n\r", msgE.longueur, code, code2);
+
   {
-    Serial.printf("autre code code1: %02X code2:%02X\n\r", msg.code, msg.code2);
-    if (msg.code=='V')  // veille
+    if (code=='V')  // veille
     {
-      if (msg.code2=='0')  // arret reveil periodique
+      if (code2=='0')  // arret reveil periodique
       {
         reveil_periodique = 0;
         xTimerStop(xTimer_ReveilPeriodique,100);
       }
-      else if (msg.code2=='1')  // activation reveil periodique
+      else if (code2=='1')  // activation reveil periodique
       {
         uint16_t periode;
-        const uint8_t payloadLength = msg.longueur - 4;
+        const uint16_t payloadLength = msgE.longueur - 7;
+        if (payloadLength > MAX_PAYLOAD)
+          return;
         uint8_t payload[MAX_PAYLOAD + 1] = {};
-        memcpy(payload, msg.payload, payloadLength);
+        memcpy(payload, &msgE.msg[6], payloadLength);
         payload[payloadLength] = 0;
-        uint8_t res = extraction_mess(payload, 2, &periode);  // type 1 : uint8_t  type2:uint16_t
+        const bool res = Extract_numerique(payload, periode);
         if (log_detail>=2) Serial.printf("reveil periodique : %isec  res:%i\n\r", periode, res);
-        if (!res && periode>=10 && periode <=600)  // periode entre 10 secondes et 10 minutes
+        if (res && periode>=10 && periode <=600)  // periode entre 10 secondes et 10 minutes
         {
           reveil_periodique = periode;
           xTimerChangePeriod(xTimer_ReveilPeriodique, periode*(1000/portTICK_PERIOD_MS),100);
@@ -7982,7 +8081,8 @@ void traitement_message_recu(Message_Struct &msg)
         }
       }
     }
-    traitement_message_recu_appli(msg);
+
+    //traitement_message_recu_appli(msg);
   }
 }
 
@@ -8067,10 +8167,10 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
   }
 }
 
-void envoi_ack(Message_Struct &msg)
+void envoi_ack(St_Message_t &msg)
 {
   Message_Struct ack_msg;
-  ack_msg.destinataire = msg.emetteur | 0x80;  // bit fort à 1 pour indiquer que c'est un message hexadécimal
+  ack_msg.destinataire = msg.msg[0] | 0x80;  // bit fort à 1 pour indiquer que c'est un message hexadécimal
   ack_msg.emetteur = My_Address ;
   ack_msg.longueur = 4+0;  // longueur du payload
   ack_msg.num_seq = num_sequentiel;  // renvoyer le numéro séquentiel reçu
@@ -8080,7 +8180,7 @@ void envoi_ack(Message_Struct &msg)
 
   ack_msg.code2 = 0;     // 0 si pas de message à envoyer, 1 si il y en a.
   uint8_t node;
-  uint8_t res_node = conversion_node(msg.emetteur, &node);
+  uint8_t res_node = conversion_node(msg.msg[0], &node);
   if (!res_node)   // On ne renvoie un ack qu'a un node deja valide
   {
     if (node_buffer_used(node) > 0) ack_msg.code2 = 1;  // il y a des messages dans la queue d'envoi

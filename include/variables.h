@@ -6,7 +6,7 @@
 
 //----------    CONFIGURATION  ---------------------------
 
-//#define END_NODE // Si non defini : il s'agit de la gateway
+#define END_NODE // Si non defini : il s'agit de la gateway
 
 //-------------------------------------------------------
 
@@ -125,7 +125,8 @@
 
 const uint8_t MAC_SERVEUR[] = {0xB0, 0xCB, 0xD8, 0xE9, 0x0C, 0x74};
 
-#define MAX_PAYLOAD 120
+#define MSG_SIZE 110
+#define MAX_PAYLOAD  MSG_SIZE-8
 #define MAX_TEMP 30   // taille max autorisée pour l'envoi des temp/humid
 #define SERVER_ADD 'H'
 
@@ -133,10 +134,10 @@ typedef struct __attribute__((packed)) {   // packed permet d'éviter les octets
     uint8_t destinataire;
     uint8_t emetteur;
     uint8_t longueur;
-    uint8_t num_seq;  // pour renvoi Ack
-    uint8_t statut;  //  bit0-1:node actif(C) bit2:dernier message  bit3:1:pas d'ack 
     uint8_t code;
     uint8_t code2;
+    uint8_t num_seq;  // pour renvoi Ack
+    uint8_t statut;  //  bit0-1:node actif(C) bit2:dernier message  bit3:1:pas d'ack 
     uint8_t payload[MAX_PAYLOAD];
 } Message_Struct;
 
@@ -300,7 +301,6 @@ extern int8_t last_rssi;
 #endif
 
 // Structure d'un message uart
-#define MSG_SIZE 128
 #ifdef __cplusplus
 static_assert(sizeof(Message_Struct) <= MSG_SIZE - 1,
               "Message_Struct ne tient pas dans St_Message_t");
@@ -369,6 +369,9 @@ void traitement_rx(St_Message_t& mess);
 uint8_t conversion_node(uint8_t emetteur, uint8_t *node);
 uint8_t requete_Get_appli(const char* var, float* valeur);
 #ifdef __cplusplus
+// Lit le prefixe numerique d'une chaine ASCII terminee par NUL.
+bool Extract_numerique(const uint8_t* message, uint8_t& value);
+bool Extract_numerique(const uint8_t* message, uint16_t& value);
 uint8_t requete_Set_appli(String param, float valf);
 #else
 uint8_t requete_Set_appli(const char* param, float valf);
@@ -405,7 +408,7 @@ void envoi_temp_hygro();
 void writeLogG(uint8_t code, uint16_t c1, uint16_t c2, uint16_t c3);
 
 void passage_deep_sleep(uint64_t temps, uint8_t index);
-void envoi_ack(Message_Struct &msg);
+void envoi_ack(St_Message_t &msg);
 
 extern float Vbatt_ESP;   // Tension batterie ESP
 extern float Vbatt_Th;   // Tension batterie thermomètre
@@ -589,7 +592,7 @@ void setup_0();
 void setup_nvs();
 void setup_1();
 void setup_2();
-uint8_t requete_action_appli(const char* reg, const char* data);
+uint8_t requete_action_appli(const char* reg, uint16_t data);
 void appli_event_on(systeme_eve_t evt);
 void appli_event_off(systeme_eve_t evt);
 #ifdef __cplusplus

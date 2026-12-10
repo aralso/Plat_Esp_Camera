@@ -43,14 +43,11 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 extern WiFiClient client;
 extern Preferences preferences_nvs;  // Déclaration externe
 
-#ifdef END_NODE  // routage
+#ifdef END_NODE  // table de routage
   #ifdef ESP32_ATTACHED_TO_STM32   
   const UartRouteEntry uartRouteTable[] = {
     { UART_ADDRESS_STM32, UART_ADDRESS_STM32, UART_ROUTE_STM32 },
     { UART_ADDRESS_DEBUG, UART_ADDRESS_DEBUG, UART_ROUTE_DEBUG },
-    { 'H', 'H', ESPNOW_ROUTE },
-    { 'I', 'I', ESPNOW_ROUTE },
-    { 'J', 'J', ESPNOW_ROUTE },
     { 'A', 'Z', UART_ROUTE_STM32 },
     { 'a', 'z', UART_ROUTE_STM32 },
     { '3', '3', HTTP_ROUTE},
@@ -58,9 +55,6 @@ extern Preferences preferences_nvs;  // Déclaration externe
   };
   #else  // End Node independant
   const UartRouteEntry uartRouteTable[] = {  // Uart1-Debug : 1, Z   ESP:0,D,  Uart2-stm:A-z
-    { 'H', 'H', ESPNOW_ROUTE },
-    { 'I', 'I', ESPNOW_ROUTE },
-    { 'J', 'J', ESPNOW_ROUTE },
     { 'A', 'Y', UART_ROUTE_STM32 },
     { '2', '2', UART_ROUTE_STM32 },
     { '1', '1', UART_ROUTE_DEBUG },
@@ -70,15 +64,13 @@ extern Preferences preferences_nvs;  // Déclaration externe
   };
   #endif
 #else  // Gateway
-  const UartRouteEntry uartRouteTable[] = {  // ESP:0,B   Serial-UartUSB-Debug : 1, x    Serial1-Uart0-stm:A-z
+  const UartRouteEntry uartRouteTable[] = {  // ESP:0,B   Serial-UartUSB-Debug : 1, x    Serial1-Uart0-stm:A-v
     { '1', '1', UART_ROUTE_STM32 },
     { '2', '2', UART_ROUTE_DEBUG },
     { 'x', 'x', UART_ROUTE_DEBUG },
-    { 'H', 'H', ESPNOW_ROUTE },
-    { 'I', 'I', ESPNOW_ROUTE },
-    { 'J', 'J', ESPNOW_ROUTE },
-    { 'A', 'w', UART_ROUTE_STM32 },
+    { 'A', 'v', UART_ROUTE_STM32 },
     { 'y', 'z', UART_ROUTE_STM32 },
+    { 'w', 'w', HTTP_ROUTE},
     { '3', '3', HTTP_ROUTE},
     { '4', '4', ESPNOW_ROUTE}
   };
@@ -145,10 +137,10 @@ void OnDataSent(const uint8_t* mac_addr, esp_now_send_status_t status);
 
 uint8_t parseMacString(const char* str, uint8_t mac[6]);
 float absoluteHumidity(float temperature, float relativeHumidity);
-void traitement_message_recu(Message_Struct &msg);
 uint8_t enreg_valeur();
 
-
+// fonctions externes
+uint8_t nbIm_to_code (uint8_t nb_images);
 
 
 
@@ -1040,12 +1032,12 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
 }
 
 // type5 : reception message ACTION par uart ou par page web
-uint8_t requete_action_appli(const char *reg, const char *data)
+uint8_t requete_action_appli(const char *reg, uint16_t data)
 {
   uint8_t res=1;
 
 
-  if (strcmp(reg, "Photo") == 0)
+  if (strcmp(reg, "Pho") == 0)
     {
       res=0;
       battery_level = 0;  // permet de ne pas encoder en lpc la photo et de ne pas l'envoyer au serveur
@@ -1056,11 +1048,13 @@ uint8_t requete_action_appli(const char *reg, const char *data)
         if (erreur_queue<5) num_err_queue[erreur_queue]=3;
         erreur_queue++;
       }
+      strcpy(buffer_dmp, "Ok photo");
     }
 
-  if (strcmp(reg, "Video") == 0)
+  if (strcmp(reg, "Vid") == 0)
     {
       res=0;
+      code_nb_images = nbIm_to_code(cap_nb_images);
       systeme_eve_t evt = { EVENT_PRISE_VIDEO, 0 };  // Exemple : donnée = 123
       BaseType_t xres = xQueueSend(eventQueue, &evt, (TickType_t)(10 / portTICK_PERIOD_MS));
       if (xres != pdTRUE)
@@ -1068,9 +1062,10 @@ uint8_t requete_action_appli(const char *reg, const char *data)
         if (erreur_queue<5) num_err_queue[erreur_queue]=3;
         erreur_queue++;
       }
+      strcpy(buffer_dmp, "Ok debut video");
     }
 
-  if (strcmp(reg, "Tint") == 0)
+  if (strcmp(reg, "Tin") == 0)
     {
       res=0;
       float humid;
@@ -1272,22 +1267,6 @@ float readBatteryVoltage() {
 }
 
 
-void traitement_message_recu_appli(Message_Struct &msg)
-{
-  uint8_t mess_valid=0;
-
-  Serial.printf("code1: %i code2:%i\n\r", msg.code, msg.code2);
-
-  if (!mess_valid)
-  {
-    if (log_detail >=3) Serial.println("message pas valide");
-  }
-
-  if (!(msg.statut & 0b1000)) // demande d'ack => envoi ack
-  {
-    envoi_ack(msg);
-  }
-}
 
 
 void traitement_espnow_recv(EspNowRecvMsg_t &recv) {

@@ -77,59 +77,62 @@ struct jpeg_reader_t : public lpc_stream_in_t
     }
 };
 
-// Reader that extracts the nth MJPEG frame from an AVI (searches for JPEG SOI/EOI markers)
+// Reader that extracts successive MJPEG frames from an AVI using JPEG SOI/EOI markers.
 struct avi_frame_reader_t : public lpc_stream_in_t
 {
     File file;
-    uint32_t start_pos;
-    uint32_t end_pos;
+    uint32_t next_search_pos;
     uint32_t remaining;
 
-    avi_frame_reader_t(fs::FS &fs, const char *path, uint32_t index)
+    avi_frame_reader_t(fs::FS &fs, const char *path, uint32_t search_pos = 0)
     {
         file = fs.open(path, FILE_READ);
         assert(file);
-        start_pos = 0;
-        end_pos = 0;
+        next_search_pos = search_pos;
+        remaining = 0;
+    }
+
+    bool next_frame()
+    {
         remaining = 0;
 
-        // Find the index-th JPEG SOI (0xFFD8)
+        // Find the next JPEG SOI (0xFFD8) after the previous frame.
         uint8_t prev = 0;
-        uint32_t frame_count = 0;
-        file.seek(0);
+        uint32_t start_pos = 0;
+        bool found_start = false;
+        file.seek(next_search_pos);
         while (file.available()) {
             uint8_t b = file.read();
             if (prev == 0xFF && b == 0xD8) {
-                if (frame_count == index) {
-                    start_pos = file.position() - 2;
-                    break;
-                }
-                frame_count++;
+                start_pos = file.position() - 2;
+                found_start = true;
+                break;
+            }
+            prev = b;
+        }
+        if (!found_start)
+            return false;
+
+        // Find the end of this JPEG (0xFFD9).
+        prev = 0;
+        uint32_t end_pos = 0;
+        file.seek(start_pos);
+        while (file.available()) {
+            uint8_t b = file.read();
+            if (prev == 0xFF && b == 0xD9) {
+                end_pos = file.position();
+                break;
             }
             prev = b;
         }
 
-        if (start_pos != 0 || (start_pos == 0 && index == 0)) {
-            // find EOI 0xFFD9
-            prev = 0;
-            file.seek(start_pos);
-            while (file.available()) {
-                uint8_t b = file.read();
-                if (prev == 0xFF && b == 0xD9) {
-                    end_pos = file.position();
-                    break;
-                }
-                prev = b;
-            }
-        }
+        if (end_pos <= start_pos)
+            return false;
 
-        if (end_pos > start_pos) {
-            remaining = end_pos - start_pos;
-            file.seek(start_pos);
-        } else {
-            // not found - set remaining to 0
-            remaining = 0;
-        }
+        remaining = end_pos - start_pos;
+        next_search_pos = end_pos;
+        file.seek(start_pos);
+        return true;
     }
 
     ~avi_frame_reader_t()
@@ -783,8 +786,8 @@ uint8_t encodeFile()
 		{
 			Serial.printf("probe echec: res:%i nb_image:%i\n\r", probe_result, nb_images_orig);
 			// Fallback: extract first MJPEG frame from the AVI and inspect its JPEG header for size/quality
-			avi_frame_reader_t afr(SD_MMC, path_c, 0);
-			if (afr.remaining > 0)
+			avi_frame_reader_t afr(SD_MMC, path_c);
+			if (afr.next_frame())
 			{
 				uint32_t frlen = afr.remaining;
 				uint8_t *frame_buf = (uint8_t*)malloc(frlen);
@@ -1038,11 +1041,21 @@ uint8_t encodeFile()
 	encoder.open(settings, &stream_out);
 	unsigned long encprec = millis();
 	unsigned long enc3=0;
+	uint32_t avi_search_pos = 0;
 
 	for (uint32_t i = 0; i < settings.frame_count; ++i)
 	{
 		if (type_fichier) {
-			avi_frame_reader_t avi(SD_MMC, path_c, i);
+			avi_frame_reader_t avi(SD_MMC, path_c, avi_search_pos);
+			if (!avi.next_frame()) {
+				Serial.printf("AVI frame %u not found during LPC encoding\n\r", (unsigned)i);
+				encoder.close();
+				stream_out.close();
+				inFile.close();
+				SD_MMC.remove(output_path.c_str());
+				return 5;
+			}
+			avi_search_pos = avi.next_search_pos;
 			encoder.encode_jpeg(&avi);
 		} else {
 			jpeg_reader_t jpeg(SD_MMC, path_c);   // lecture du fichier JPEG

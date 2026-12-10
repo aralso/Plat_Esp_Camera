@@ -31,6 +31,22 @@
 #include "freertos/timers.h"
 #include <stdint.h>
 
+// modification du fichier ov2640.c (/.pio/libdeps/), fonction set_vflip_sensor, lignes 406 à 420.
+/*
+int ret = write_reg_bits(sensor, BANK_SENSOR, REG04, REG04_VREF_EN, enable ? 1 : 0);
+    if (ret != 0) {
+        return ret;
+    }
+
+    ret = write_reg_bits(sensor, BANK_SENSOR, REG04, REG04_VFLIP_IMG, enable ? 1 : 0);
+    if (ret != 0) {
+        return ret;
+    }
+
+    sensor->status.vflip = enable ? 1 : 0;
+    return 0;
+    */
+
 #ifdef SDCARD
 #include "SDMMC.h"
 #endif
@@ -927,6 +943,9 @@ uint8_t capture_photo_sd()
         int current_hour = hour;
         int attempts = 0;
         
+        uint8_t size_code = 0;
+        framesize_t cam_size = (framesize_t)0;
+        uint8_t comp_txJpg=0, code_comp=0;
         do {
             // File name: C<ADDRESS>-YYMMDD-HHMMSS-<Global><NBImgInit>-<nb><size><comp>.jpg
             int yy = year % 100;
@@ -934,21 +953,19 @@ uint8_t capture_photo_sd()
             //int images_code = 1; // single photo
 
             // 2) Framesize code: derive from actual image width using size_to_code
-            uint8_t size_code = 0;
-            framesize_t cam_size = (framesize_t)0;
             // img_width captured earlier
             size_to_code((uint16_t)img_width, cam_size, size_code);
-            if (log_detail>=2) Serial.printf("Size: img_width=%d, -> cam_size=%d, code=%d\n\r", img_width, (int)cam_size, (int)size_code);
+            if (log_detail>=5) Serial.printf("Size: img_width=%d, -> cam_size=%d, code=%d\n\r", img_width, (int)cam_size, (int)size_code);
 
             // 3) Compression code: normalize using code_to_compjpg
             // modif : utilisation de current_sensor_quality (qualite camera)
-            uint8_t comp_txJpg, code_comp;
             txcam_to_compjpg(current_sensor_quality, comp_txJpg, code_comp);
-            //Serial.printf("Compression: cap_jpg_comp=%d -> txJpg=%d, txCam=%d)\n", (int)cap_jpg_comp, (int)comp_txJpg, (int)comp_txCam);
+            if (log_detail>=5) Serial.printf("Qualite Compression: cap_jpg_comp=%d -> txJpg=%d, txCam=%d code=%d)\n",
+                 (int)cap_jpg_comp, (int)comp_txJpg, (int)current_sensor_quality, code_comp);
 
             char global_code = triplet_to_global(1, size_code, code_comp);
 
-            snprintf(file_path, sizeof(file_path), "%s/C%s-%02d%02d%02d-%02d%02d%02d-1%c-1%d%d.jpg",
+            snprintf(file_path, sizeof(file_path), "%s/C%c-%02d%02d%02d-%02d%02d%02d-1%c-1%d%d.jpg",
                      dir_path, ADDRESS, yy, month, day, current_hour, current_min, current_sec,
                      global_code,  size_code, code_comp);
             
@@ -1002,7 +1019,7 @@ uint8_t capture_photo_sd()
                     memcpy(&tmp_buf[6 + plen], &buf[2], save_len - 2);
                     save_buf = tmp_buf;
                     save_len = new_len;
-                    if (log_detail>=2) Serial.printf("COM marker : qual jpeg:%i, txcam:%i, payload:%s, new_len=%u\n\r", jpeg_quality_percent, cam_q_for_file, payload, (unsigned)new_len);
+                    if (log_detail>=5) Serial.printf("COM marker : qual jpeg:%i, txcam:%i, payload:%s, new_len=%u\n\r", jpeg_quality_percent, cam_q_for_file, payload, (unsigned)new_len);
                 }
             }
         }
@@ -1033,10 +1050,13 @@ uint8_t capture_photo_sd()
     #if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
             int64_t fr_end = esp_timer_get_time();
             uint16_t temp_sd = (fr_end - fr_start) / 1000 - temps_ready;
-            if (log_detail >= 3) ESP_LOGI(TAG, "JPG: %s  %uB temps: %ums %ums", file_path, (uint32_t)(fb_len), temps_ready, temp_sd);
+
+            if (log_detail>=3) Serial.printf("Photo: Size:%i->W%d-C%d  Qual:%d->W%d-C%d lg:%lu  %i+%ims  %s\n\r",
+                img_width, cam_size, size_code, jpeg_quality_percent, cam_q_for_file, code_comp  , fb_len, temps_ready, temp_sd, file_path);
+            if (log_detail >= 5) ESP_LOGI(TAG, "JPG: %s  %uB temps: %ums %ums", file_path, (uint32_t)(fb_len), temps_ready, temp_sd);
     #endif
 
-    if (log_detail >= 3) ESP_LOGI(TAG, "encodage photo ? res:%i batt:%i path=%s ", resultat, battery_level, file_path);
+    if (log_detail >= 4) ESP_LOGI(TAG, "encodage photo ? res:%i batt:%i ", resultat, battery_level);
 
     // envoi photo compressee au serveur
     if ((battery_level > 20) && (resultat==0))
@@ -1176,9 +1196,15 @@ uint8_t capture_avi_b()
 
         char global_code = triplet_to_global((uint8_t)images_code, size_code, code_comp);
 
-        snprintf(avi_session.file_path, sizeof(avi_session.file_path), "/sdcard%s/C%s-%02d%02d%02d-%02d%02d%02d-%d%c-%d%d%d.avi",
+        snprintf(avi_session.file_path, sizeof(avi_session.file_path), "%s/C%c-%02d%02d%02d-%02d%02d%02d-%d%c-%d%d%d.avi",
                  dir_path_small, ADDRESS, yy, month, day, hour, min, sec,
                  code_nb_images, global_code, images_code, size_code, code_comp);
+
+        // meme nom de fichier sauf le 1 en nb d'images et jpeg
+        snprintf(path_c, sizeof(path_c), "%s/C%c-%02d%02d%02d-%02d%02d%02d-1%c-%d%d%d.jpg",
+                 dir_path_small, ADDRESS, yy, month, day, hour, min, sec,
+                  global_code, images_code, size_code, code_comp);
+
 
         if (log_detail >= 3) ESP_LOGI(TAG, "Starting AVI to %s", avi_session.file_path);
 
@@ -1205,10 +1231,6 @@ uint8_t capture_avi_b()
             mjpegw_add_frame_jpg(avi_session.avi, fb->buf, fb->len);
 
             // enregistrement de la première image en fichier temporaire, pour encode puis envoi
-            //TODO
-            strncpy(path_c, avi_session.file_path, sizeof(path_c)); // TODO vérifier tailles 64-> 128
-            path_c[20]='1';
-            strcpy(path_c + strlen(path_c) - 4 , ".jpg");
 
             /*String path_1jpg = String(avi_session.file_path);
             path_1jpg.setCharAt(20,'1');  // remplace le code image par 1
@@ -1222,7 +1244,7 @@ uint8_t capture_avi_b()
 
             uint8_t result = writeFile(fs, path_c, fb->buf, fb->len);
 
-            if (log_detail >= 3) ESP_LOGI(TAG, "encodage 1ere image res:%i batt:%i path=%s ", result, battery_level, path_c);
+            if (log_detail >= 3) ESP_LOGI(TAG, " 1ere image jpeg res:%i batt:%i path=%s ", result, battery_level, path_c);
 
             // envoi photo 1 compressee au serveur
             if ((battery_level > 20) && (!result))
@@ -1261,7 +1283,14 @@ uint8_t capture_avi_b()
                 avi_session.avi = NULL;
                 return 1;
             }
-            mjpegw_add_frame(avi_session.avi, rgb_buf, quality);
+            if (!mjpegw_add_frame(avi_session.avi, rgb_buf, quality)) {
+                free(rgb_buf);
+                camera_fb_return_tracked(fb);
+                if (log_detail >= 1) ESP_LOGE(TAG, "capture_avi: RGB frame encoding failed");
+                mjpegw_close(avi_session.avi);
+                avi_session.avi = NULL;
+                return 1;
+            }
             unsigned long t_add_end = millis();
             temps_add = (unsigned)(t_add_end - t_open_end);
             free(rgb_buf);
@@ -1361,7 +1390,19 @@ uint8_t capture_avi_b()
                         return 1;
                     }
 
-                    mjpegw_add_frame(avi_session.avi, rgb2, avi_session.quality);
+                    if (!mjpegw_add_frame(avi_session.avi, rgb2, avi_session.quality)) {
+                        free(rgb2);
+                        camera_fb_return_tracked(fbi);
+                        if (log_detail >= 1) ESP_LOGE(TAG, "capture_avi: RGB frame encoding failed");
+                        mjpegw_close(avi_session.avi);
+                        avi_session.avi = NULL;
+                        avi_session.active = false;
+                        if (avi_session.timer) {
+                            xTimerDelete(avi_session.timer, 0);
+                            avi_session.timer = NULL;
+                        }
+                        return 1;
+                    }
                     t_add_end = millis();
                     temps_add = (unsigned)(t_add_end - t_capture_end);
                     free(rgb2);
@@ -1618,7 +1659,10 @@ static void cmd_handler(AsyncWebServerRequest *request)
     }
 
     int val = atoi(value);
-    if (log_detail >= 3) ESP_LOGI(TAG, "%s = %d", variable, val);
+    if (log_detail >= 3) {
+        Serial.printf("[CAM] cmd_handler(): %s = %d\n\r", variable, val);
+        Serial.flush();
+    }
     sensor_t *s = esp_camera_sensor_get();
     int res = camera_set_parameter(s, variable, val, true);
 

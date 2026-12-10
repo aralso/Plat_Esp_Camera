@@ -134,10 +134,10 @@ typedef struct { char gc; uint8_t images; uint8_t size; uint8_t comp; } global_e
 // Unified static table mapping single-char global code to the triplet (images_code, size_code, comp_code)
 // A..Z entries, A fixed to 100 (1,0,0), Z fixed to 789 (7,8,9), intermediates unique.
 static global_entry_t global_table[] = {
-    { 'A', 1, 0, 5 }, // 96-30 : 1,5
-    { 'B', 1, 1, 5 }, // 128-30 : 1,9
-    { 'C', 1, 2, 6 }, // 176-30 : 3,2
-    { 'D', 1, 3, 5 }, // 240-30 : 4,3
+    { 'A', 1, 2, 4 }, // 96-30 : 1,5
+    { 'B', 1, 2, 5 }, // 128-30 : 1,9
+    { 'C', 1, 3, 4 }, // 176-30 : 3,2
+    { 'D', 1, 4, 8 }, // 240-30 : 4,3
     { 'E', 1, 3, 7 }, // 240-75 : 6
     { 'F', 1, 4, 3 }, // 480-15 : 8
     { 'G', 1, 5, 3 }, // 640-15 : 12
@@ -150,12 +150,12 @@ static global_entry_t global_table[] = {
     { 'N', 2, 7, 4 },
     { 'O', 3, 4, 4 },
     { 'P', 3, 7, 4 },
-    { 'Q', 4, 8, 4 },
+    { 'Q', 4, 2, 5 },
     { 'R', 4, 0, 4 },
     { 'S', 4, 1, 4 },
     { 'T', 4, 2, 4 },
     { 'U', 4, 3, 4 },
-    { 'V', 5, 4, 4 },
+    { 'V', 5, 2, 5 },
     { 'W', 6, 5, 4 },
     { 'X', 6, 6, 4 },
     { 'Y', 7, 7, 4 },
@@ -986,13 +986,13 @@ bool global_to_triplet(char global_code, uint8_t &images_code, uint8_t &size_cod
 
 char triplet_to_global(uint8_t images_code, uint8_t size_code, uint8_t comp_code)
 {
-    if (log_detail>=4) Serial.printf("triplet_to_global: searching for images_code=%d, size_code=%d, comp_code=%d\n\r", images_code, size_code, comp_code);
+    if (log_detail>=5) Serial.printf("triplet_to_global: searching for images_code=%d, size_code=%d, comp_code=%d\n\r", images_code, size_code, comp_code);
     // Exact match first
     for (size_t i = 0; i < global_table_count; ++i)
     {
         if (global_table[i].images == images_code && global_table[i].size == size_code && global_table[i].comp == comp_code)
         {
-            if (log_detail>=4) Serial.printf("triplet_to_global: exact match found at index %d, global_code=%c\n\r", (int)i, global_table[i].gc);
+            if (log_detail>=5) Serial.printf("triplet_to_global: exact match found at index %d, global_code=%c\n\r", (int)i, global_table[i].gc);
             return global_table[i].gc;
         }
     }
@@ -1029,6 +1029,11 @@ char triplet_to_global(uint8_t images_code, uint8_t size_code, uint8_t comp_code
         //    g.gc, best_idx, diff_images, diff_size, diff_comp, signed_sum, abs_signed, abs_sum);
     }
 
-    if (best_idx >= 0) return global_table[best_idx].gc;
+    if (best_idx >= 0) 
+    {
+        if (log_detail>=4) Serial.printf("Code_triplet Nb_img:%d, Size:%d, Qual:%d  => Code_global:%c\n\r", images_code, size_code, comp_code, global_table[best_idx].gc);
+        return global_table[best_idx].gc;
+    }
+    if (log_detail>=5) Serial.println("Erreur triplet");
     return 'Z';
 }

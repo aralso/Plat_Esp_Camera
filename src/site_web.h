@@ -1122,7 +1122,7 @@ const char index_html[] PROGMEM = R"rawliteral(
          });
     });
 
-    document.getElementById('ProtocolMessageBtn').addEventListener('click', () => {
+    const sendProtocolMessage = () => {
       const reg = document.getElementById('ProtocolMessage').value.trim();
       const responseField = document.getElementById('ProtocolResponse');
       if (!reg) {
@@ -1141,6 +1141,14 @@ const char index_html[] PROGMEM = R"rawliteral(
           responseField.textContent = `Erreur : ${error.message}`;
           console.error('Erreur lors de l’envoi du message :', error);
         });
+    };
+
+    document.getElementById('ProtocolMessageBtn').addEventListener('click', sendProtocolMessage);
+    document.getElementById('ProtocolMessage').addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        sendProtocolMessage();
+      }
     });
 
     document.getElementById('loadLogsBtn').addEventListener('click', () => {

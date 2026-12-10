@@ -207,30 +207,14 @@ struct decoder_filestream_t : public lpc_stream_out_t
 	}
 };
 #else*/
-struct decoder_filestream_t : public lpc_stream_out_t, lpc_stream_in_t
+struct decoder_filestream_t : public lpc_stream_in_t
 {
 	FILE *file;
 	decoder_filestream_t(const char *path, const char *mode) { file = fopen(path, mode); }
-	~decoder_filestream_t() { fclose(file); }
+	~decoder_filestream_t() { if (file) fclose(file); }
+	bool is_open() const { return file != NULL; }
 
-	#if 1
 	size_t read(uint8_t *data, size_t size) override { return fread(data, 1, size, file); }
-	void write(const uint8_t *data, size_t size) override { fwrite(data, 1, size, file); }
-	#else
-	size_t read(uint8_t *data, size_t size) override
-	{
-		for (int i = 0, value; i < size; i++)
-			data[i] = (fscanf(file, "%d", &value), value);
-		fscanf(file, "\n");
-		return size;
-	}
-	void write(const uint8_t *data, size_t size) override
-	{
-		for (int i = 0; i < size; i++)
-			fprintf(file, "%d ", data[i]);
-		fprintf(file, "\n");
-	}
-	#endif
 };
 //#endif
 
@@ -245,25 +229,48 @@ bool file_exists(const char *name)
 uint8_t lpc_to_avi(lpc_decoder_t &lpc, const char *path)
 {
 	const lpc_settings_t settings = lpc.get_settings();
+	if (settings.width == 0 || settings.height == 0 || settings.frame_count == 0
+		|| (size_t)settings.width > SIZE_MAX / 3 / settings.height) {
+		Serial.println("Invalid LPC dimensions or frame count for AVI output");
+		return 1;
+	}
 
 	std::string output = path;
 	output.replace(output.find_last_of('.'), std::string::npos, ".avi");
 
-	int cap_interval_dsec2 = settings.frequency;
-	struct mjpegw_context *avi = mjpegw_open(output.c_str(), settings.width, settings.height, cap_interval_dsec2 * 100000, 60, settings.frame_count, NULL);
+	size_t bytes_len = (size_t)settings.width * settings.height * 3;
+	uint8_t* bytes = (uint8_t*)malloc(bytes_len);
+	if (!bytes) {
+		Serial.println("Failed to allocate RGB frame buffer for AVI decoding");
+		return 1;
+	}
+
+	uint32_t microsec_per_frame = settings.frequency > 0
+		? (uint32_t)settings.frequency * 100000U
+		: 1000000U;
+	struct mjpegw_context *avi = mjpegw_open(output.c_str(), settings.width, settings.height,
+		microsec_per_frame, 60, settings.frame_count, NULL);
+	if (!avi) {
+		free(bytes);
+		Serial.println("Failed to open AVI output for LPC decoding");
+		return 1;
+	}
+
+	uint8_t result = 0;
+	for (int i = 0; i < settings.frame_count; i++)
 	{
-		size_t bytes_len = settings.width * settings.height * 3 * sizeof(uint8_t);
-		uint8_t* bytes = (uint8_t*)malloc(bytes_len);
-		
-		for (int i = 0; i < settings.frame_count; i++)
-		{
-			lpc.decode_frame(bytes);
-			mjpegw_add_frame(avi, bytes, 3);
+		lpc.decode_frame(bytes);
+		if (!mjpegw_add_frame(avi, bytes, 3)) {
+			Serial.printf("Failed to encode AVI frame %d\n\r", i);
+			result = 1;
+			break;
 		}
 	}
+
+	free(bytes);
 	mjpegw_close(avi);
 
-	return 0;
+	return result;
 }
 
 
@@ -303,7 +310,7 @@ uint8_t lpc_to_jpeg(lpc_decoder_t &lpc, const char *path)
 		}
 #endif
 
-		if (!img_rgb.dump_jpg(output.c_str(), 60))
+		if (!img_rgb.dump_jpg(output.c_str(), 100))
 			return 1;
 	}
 
@@ -350,11 +357,15 @@ uint8_t decodeFile()
 		{
 			String stream_path = String("/sdcard") + path_c;
 			decoder_filestream_t stream(stream_path.c_str(), "rb");
+			if (!stream.is_open()) {
+				Serial.printf("Failed to open LPC input: %s\n\r", stream_path.c_str());
+				return 1;
+			}
 			lpc_decoder_t decoder;
 			decoder.open(&stream);
-#if LPC_DEBUG_LOGS
-			Serial.printf("fread test, empty=%d\n", (int)stream.empty());
-#endif
+			#if LPC_DEBUG_LOGS
+						Serial.printf("fread test, empty=%d\n", (int)stream.empty());
+			#endif
 
 			const lpc_settings_t settings = decoder.get_settings();
 			if (log_detail>=2) printf("Decoding %d frames of size (%dx%d), LPC quality=%d\n\r", settings.frame_count, settings.width, settings.height, settings.quality);
