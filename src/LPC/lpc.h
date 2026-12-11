@@ -25,6 +25,10 @@
 #define LPC_SUPPORT_4x4 0
 #define LPC_ADAPTIVE_QP 0
 
+#ifndef FILTRE_MOYENNE
+	#define FILTRE_MOYENNE 0
+#endif
+
 #define LPC_RESTRICT(type) type __restrict
 
 /// Debug macros

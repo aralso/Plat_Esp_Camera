@@ -17,6 +17,7 @@
 #include "variables.h"
 
 extern uint8_t code_encod;
+extern uint16_t val_imS, val_widS, val_compS;
 extern char path_c[80];
 
 // Size/codec helpers
@@ -77,10 +78,12 @@ struct jpeg_reader_t : public lpc_stream_in_t
     }
 };
 
-// Reader that extracts successive MJPEG frames from an AVI using JPEG SOI/EOI markers.
+// Reader that extracts successive indexed MJPEG frames from an AVI using JPEG SOI/EOI markers.
 struct avi_frame_reader_t : public lpc_stream_in_t
 {
     File file;
+    uint32_t start_pos;
+    uint32_t end_pos;
     uint32_t next_search_pos;
     uint32_t remaining;
 
@@ -88,51 +91,50 @@ struct avi_frame_reader_t : public lpc_stream_in_t
     {
         file = fs.open(path, FILE_READ);
         assert(file);
+        start_pos = 0;
+        end_pos = 0;
         next_search_pos = search_pos;
         remaining = 0;
-    }
 
-    bool next_frame()
-    {
-        remaining = 0;
-
-        // Find the next JPEG SOI (0xFFD8) after the previous frame.
+        // Continue the same global SOI scan used to select frames by index.
         uint8_t prev = 0;
-        uint32_t start_pos = 0;
         bool found_start = false;
-        file.seek(next_search_pos);
+        file.seek(search_pos);
         while (file.available()) {
             uint8_t b = file.read();
             if (prev == 0xFF && b == 0xD8) {
                 start_pos = file.position() - 2;
+                next_search_pos = file.position();
                 found_start = true;
                 break;
             }
             prev = b;
         }
-        if (!found_start)
-            return false;
 
-        // Find the end of this JPEG (0xFFD9).
-        prev = 0;
-        uint32_t end_pos = 0;
-        file.seek(start_pos);
-        while (file.available()) {
-            uint8_t b = file.read();
-            if (prev == 0xFF && b == 0xD9) {
-                end_pos = file.position();
-                break;
+        if (!found_start && search_pos == 0)
+            next_search_pos = file.size();
+
+        if (start_pos != 0 || search_pos == 0) {
+            // find EOI 0xFFD9
+            prev = 0;
+            file.seek(start_pos);
+            while (file.available()) {
+                uint8_t b = file.read();
+                if (prev == 0xFF && b == 0xD9) {
+                    end_pos = file.position();
+                    break;
+                }
+                prev = b;
             }
-            prev = b;
         }
 
-        if (end_pos <= start_pos)
-            return false;
-
-        remaining = end_pos - start_pos;
-        next_search_pos = end_pos;
-        file.seek(start_pos);
-        return true;
+        if (end_pos > start_pos) {
+            remaining = end_pos - start_pos;
+            file.seek(start_pos);
+        } else {
+            // not found - set remaining to 0
+            remaining = 0;
+        }
     }
 
     ~avi_frame_reader_t()
@@ -733,6 +735,22 @@ uint8_t encodeFile()
     uint8_t txCam;
     code_to_compjpg( code_compression , qualite, txCam); // Code 3 -> qualite=15
 
+
+	if (!code_encod)  // code_encode null => on utilise val_imS, val_widS, val_compS
+	{
+		nb_images = val_imS;
+		code_images = nbIm_to_code (val_imS);
+		width = val_widS;
+		framesize_t i;
+		size_to_code(width, i, code_width);
+		qualite = val_compS;
+		uint8_t j;
+		tx_compjpg_to_code(qualite, code_compression, j);
+
+		code_encod = triplet_to_global(code_images, code_width, code_compression);
+	}
+
+
 	uint8_t type_fichier = 0;  // 0:jpg  1:avi
 	//  Attention : les repertoires ne doivent pas contenir de '.'
 	if (strcmp(get_filename_ext(path_c), "jpg") != 0)
@@ -786,8 +804,8 @@ uint8_t encodeFile()
 		{
 			Serial.printf("probe echec: res:%i nb_image:%i\n\r", probe_result, nb_images_orig);
 			// Fallback: extract first MJPEG frame from the AVI and inspect its JPEG header for size/quality
-			avi_frame_reader_t afr(SD_MMC, path_c);
-			if (afr.next_frame())
+			avi_frame_reader_t afr(SD_MMC, path_c, 0);
+			if (afr.remaining > 0)
 			{
 				uint32_t frlen = afr.remaining;
 				uint8_t *frame_buf = (uint8_t*)malloc(frlen);
@@ -1047,14 +1065,6 @@ uint8_t encodeFile()
 	{
 		if (type_fichier) {
 			avi_frame_reader_t avi(SD_MMC, path_c, avi_search_pos);
-			if (!avi.next_frame()) {
-				Serial.printf("AVI frame %u not found during LPC encoding\n\r", (unsigned)i);
-				encoder.close();
-				stream_out.close();
-				inFile.close();
-				SD_MMC.remove(output_path.c_str());
-				return 5;
-			}
 			avi_search_pos = avi.next_search_pos;
 			encoder.encode_jpeg(&avi);
 		} else {

@@ -69,6 +69,7 @@ extern const size_t index_ov3660_html_len;*/
 //extern const size_t index_ov5640_html_len;
 
 extern uint8_t code_encod;
+extern uint16_t val_imS, val_widS, val_compS;
 extern char path_c[80];
 
 
@@ -1082,6 +1083,7 @@ static void capture_handler_AVI(AsyncWebServerRequest *request)
 {
     // Instead of performing the long AVI capture in the HTTP handler, post a system event
     // that will trigger the background capture task. Return OK immediately to the web client.
+    code_nb_images = nbIm_to_code(cap_nb_images);
     systeme_eve_t evt = { EVENT_PRISE_VIDEO, 0 };
     BaseType_t xres = xQueueSend(eventQueue, &evt, (TickType_t)(10 / portTICK_PERIOD_MS));
     if (xres != pdTRUE) {
@@ -1201,9 +1203,9 @@ uint8_t capture_avi_b()
                  code_nb_images, global_code, images_code, size_code, code_comp);
 
         // meme nom de fichier sauf le 1 en nb d'images et jpeg
-        snprintf(path_c, sizeof(path_c), "%s/C%c-%02d%02d%02d-%02d%02d%02d-1%c-%d%d%d.jpg",
+        snprintf(path_c, sizeof(path_c), "%s/C%c-%02d%02d%02d-%02d%02d%02d-%d%c-1%d%d.jpg",
                  dir_path_small, ADDRESS, yy, month, day, hour, min, sec,
-                  global_code, images_code, size_code, code_comp);
+                  code_nb_images, global_code, size_code, code_comp);
 
 
         if (log_detail >= 3) ESP_LOGI(TAG, "Starting AVI to %s", avi_session.file_path);

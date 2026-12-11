@@ -260,6 +260,7 @@ uint8_t lpc_to_avi(lpc_decoder_t &lpc, const char *path)
 	for (int i = 0; i < settings.frame_count; i++)
 	{
 		lpc.decode_frame(bytes);
+		if (log_detail>=3) Serial.printf("Decoded image %d/%d\n\r", i + 1, settings.frame_count);
 		if (!mjpegw_add_frame(avi, bytes, 3)) {
 			Serial.printf("Failed to encode AVI frame %d\n\r", i);
 			result = 1;
@@ -285,6 +286,7 @@ uint8_t lpc_to_jpeg(lpc_decoder_t &lpc, const char *path)
 	{
 		img_data_t img_rgb(settings.width, settings.height);
 		lpc.decode_frame(img_rgb.bytes);
+		if (log_detail>=3) Serial.printf("Decoded image 1/1\n\r");
 
 		// Logs de diagnostic : passer LPC_DEBUG_LOGS a 1 (defini en haut du fichier) pour les reactiver
 #if LPC_DEBUG_LOGS
@@ -359,6 +361,7 @@ uint8_t decodeFile()
 			decoder_filestream_t stream(stream_path.c_str(), "rb");
 			if (!stream.is_open()) {
 				Serial.printf("Failed to open LPC input: %s\n\r", stream_path.c_str());
+				Serial.println("LPC decoding process finished with an error");
 				return 1;
 			}
 			lpc_decoder_t decoder;
@@ -376,11 +379,18 @@ uint8_t decodeFile()
 				res = lpc_to_jpeg(decoder, path_c);
 
 			decoder.close();
+			if (res == 0) {
+				if (log_detail>=3) Serial.printf("LPC decoding process finished successfully (%d image(s))\n\r", settings.frame_count);
+			}
+			else
+				Serial.printf("LPC decoding process finished with error code %u\n\r", res);
 			return res;
 		}
 
+		Serial.println("LPC decoding process finished with an error: input is not an LPC file");
 		return 1;
 	}
 
+	Serial.println("LPC decoding process finished with an error: input file not found");
 	return 1;
 }

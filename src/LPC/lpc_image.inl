@@ -174,6 +174,16 @@ struct JDEC
 	uint32_t(*infunc)(JDEC*, uint8_t*, uint32_t);/* Pointer to jpeg stream input function */
 	rgb_jpg_decoder device;			/* Pointer to I/O device identifiler for the session */
 	bool swap = false;
+#if FILTRE_MOYENNE
+	bool mean_filter_enabled;
+	uint32_t mean_luma_row_count;
+	uint32_t mean_chroma_row_count;
+	uint32_t *mean_luma_sums;
+	uint32_t *mean_cb_sums;
+	uint32_t *mean_cr_sums;
+	uint32_t *mean_luma_row_ids;
+	uint32_t *mean_chroma_row_ids;
+#endif
 };
 
 /* Error code */
@@ -199,12 +209,195 @@ static uint32_t _jpg_read(LPC_RESTRICT(JDEC*) decoder, LPC_RESTRICT(uint8_t*) bu
 	return (uint32_t)decoder->device.input->read_bytes(buf, len);
 }
 
+#if FILTRE_MOYENNE
+static const uint32_t MEAN_FILTER_UNUSED_ROW = 0xFFFFFFFFu;
+
+static uint32_t mean_filter_edge(uint32_t output_edge, uint32_t input_size, uint32_t output_size)
+{
+	return (output_edge * input_size + output_size - 1) / output_size;
+}
+
+static void mean_filter_store_luma(const JDEC *decoder, macroblock_t *macroblocks, uint32_t x, uint32_t y, uint8_t value)
+{
+	macroblock_t &mb = macroblocks[(x / MB_SIZE) * decoder->num_mb_y + y / MB_SIZE];
+	uint32_t local_x = x % MB_SIZE;
+	uint32_t local_y = y % MB_SIZE;
+	uint32_t block_i = local_x / LUMA_BLOCK_SIZE;
+	uint32_t block_j = local_y / LUMA_BLOCK_SIZE;
+	luma_block_t &block = mb.luma[block_i * LUMA_BLOCK_COUNT + block_j];
+	block.Y[(local_x % LUMA_BLOCK_SIZE) * LUMA_BLOCK_SIZE + local_y % LUMA_BLOCK_SIZE] = value;
+}
+
+static void mean_filter_store_chroma(const JDEC *decoder, macroblock_t *macroblocks, uint32_t x, uint32_t y, uint8_t cb, uint8_t cr)
+{
+	uint32_t pixel_x = x * 2;
+	uint32_t pixel_y = y * 2;
+	macroblock_t &mb = macroblocks[(pixel_x / MB_SIZE) * decoder->num_mb_y + pixel_y / MB_SIZE];
+	uint32_t local_x = (pixel_x % MB_SIZE) / 2;
+	uint32_t local_y = (pixel_y % MB_SIZE) / 2;
+	uint32_t index = local_x * CHROMA_BLOCK_SIZE + local_y;
+	mb.chroma_u.C[index] = cb;
+	mb.chroma_v.C[index] = cr;
+}
+
+static void mean_filter_release(JDEC *decoder)
+{
+	lpc_free(decoder->mean_luma_sums);
+	lpc_free(decoder->mean_cb_sums);
+	lpc_free(decoder->mean_cr_sums);
+	lpc_free(decoder->mean_luma_row_ids);
+	lpc_free(decoder->mean_chroma_row_ids);
+	decoder->mean_luma_sums = nullptr;
+	decoder->mean_cb_sums = nullptr;
+	decoder->mean_cr_sums = nullptr;
+	decoder->mean_luma_row_ids = nullptr;
+	decoder->mean_chroma_row_ids = nullptr;
+	decoder->mean_filter_enabled = false;
+}
+
+static bool mean_filter_init(JDEC *decoder)
+{
+	if (decoder->out_width == 0 || decoder->out_height == 0 ||
+		decoder->in_width == 0 || decoder->in_height == 0 ||
+		decoder->out_width > decoder->in_width || decoder->out_height > decoder->in_height)
+		return false;
+
+	uint32_t mcu_height = decoder->msy * 8;
+	uint32_t luma_rows = (mcu_height * decoder->out_height + decoder->in_height - 1) / decoder->in_height + 2;
+	uint32_t chroma_width = (decoder->out_width + 1) / 2;
+	uint32_t chroma_height = (decoder->out_height + 1) / 2;
+	uint32_t chroma_rows = luma_rows;
+	if (luma_rows > decoder->out_height) luma_rows = decoder->out_height;
+	if (chroma_rows > chroma_height) chroma_rows = chroma_height;
+
+	decoder->mean_luma_row_count = luma_rows;
+	decoder->mean_chroma_row_count = chroma_rows;
+	decoder->mean_luma_sums = lpc_alloc<uint32_t>((size_t)luma_rows * decoder->out_width, "Mean filter luma");
+	decoder->mean_cb_sums = lpc_alloc<uint32_t>((size_t)chroma_rows * chroma_width, "Mean filter Cb");
+	decoder->mean_cr_sums = lpc_alloc<uint32_t>((size_t)chroma_rows * chroma_width, "Mean filter Cr");
+	decoder->mean_luma_row_ids = lpc_alloc<uint32_t>(luma_rows, "Mean filter luma rows");
+	decoder->mean_chroma_row_ids = lpc_alloc<uint32_t>(chroma_rows, "Mean filter chroma rows");
+
+	if (!decoder->mean_luma_sums || !decoder->mean_cb_sums || !decoder->mean_cr_sums ||
+		!decoder->mean_luma_row_ids || !decoder->mean_chroma_row_ids) {
+		mean_filter_release(decoder);
+		return false;
+	}
+
+	memset(decoder->mean_luma_row_ids, 0xFF, sizeof(uint32_t) * luma_rows);
+	memset(decoder->mean_chroma_row_ids, 0xFF, sizeof(uint32_t) * chroma_rows);
+	decoder->mean_filter_enabled = true;
+	return true;
+}
+
+static bool _jpg_write_mean_filtered(const JDEC *decoder, const rgb_t *input, const JRECT &rect, uint16_t width, uint16_t height)
+{
+	macroblock_t *macroblocks = (macroblock_t*)decoder->device.output;
+	uint32_t dy = (rect.top * decoder->out_height) / decoder->in_height;
+	uint32_t source_y_end = mean_filter_edge(dy + 1, decoder->in_height, decoder->out_height);
+	uint32_t chroma_y = dy / 2;
+	uint32_t chroma_y_end = mean_filter_edge(min((chroma_y + 1) * 2, decoder->out_height),
+		decoder->in_height, decoder->out_height);
+	uint32_t chroma_width = (decoder->out_width + 1) / 2;
+
+	for (uint32_t row = 0; row < height; row++) {
+		uint32_t source_y = rect.top + row;
+		uint32_t dx = (rect.left * decoder->out_width) / decoder->in_width;
+		uint32_t source_x_end = mean_filter_edge(dx + 1, decoder->in_width, decoder->out_width);
+		uint32_t chroma_x = dx / 2;
+		uint32_t chroma_x_end = mean_filter_edge(min((chroma_x + 1) * 2, decoder->out_width),
+			decoder->in_width, decoder->out_width);
+
+		for (uint32_t column = 0; column < width; column++) {
+			uint32_t source_x = rect.left + column;
+			const rgb_t &pixel = input[column + row * width];
+			uint32_t luma_slot = dy % decoder->mean_luma_row_count;
+			if (decoder->mean_luma_row_ids[luma_slot] != dy) {
+				if (decoder->mean_luma_row_ids[luma_slot] != MEAN_FILTER_UNUSED_ROW)
+					return false;
+				memset(decoder->mean_luma_sums + (size_t)luma_slot * decoder->out_width, 0,
+					sizeof(uint32_t) * decoder->out_width);
+				decoder->mean_luma_row_ids[luma_slot] = dy;
+			}
+			uint32_t luma_index = luma_slot * decoder->out_width + dx;
+			decoder->mean_luma_sums[luma_index] += pixel.r;
+
+			uint32_t chroma_slot = chroma_y % decoder->mean_chroma_row_count;
+			if (decoder->mean_chroma_row_ids[chroma_slot] != chroma_y) {
+				if (decoder->mean_chroma_row_ids[chroma_slot] != MEAN_FILTER_UNUSED_ROW)
+					return false;
+				memset(decoder->mean_cb_sums + (size_t)chroma_slot * chroma_width, 0,
+					sizeof(uint32_t) * chroma_width);
+				memset(decoder->mean_cr_sums + (size_t)chroma_slot * chroma_width, 0,
+					sizeof(uint32_t) * chroma_width);
+				decoder->mean_chroma_row_ids[chroma_slot] = chroma_y;
+			}
+			uint32_t chroma_index = chroma_slot * chroma_width + chroma_x;
+			decoder->mean_cb_sums[chroma_index] += pixel.g;
+			decoder->mean_cr_sums[chroma_index] += pixel.b;
+
+			if (source_x + 1 == source_x_end && source_y + 1 == source_y_end) {
+				uint32_t source_x_start = mean_filter_edge(dx, decoder->in_width, decoder->out_width);
+				uint32_t source_y_start = mean_filter_edge(dy, decoder->in_height, decoder->out_height);
+				uint32_t sample_count = (source_x_end - source_x_start) * (source_y_end - source_y_start);
+				uint32_t value = decoder->mean_luma_sums[luma_index];
+				mean_filter_store_luma(decoder, macroblocks, dx, dy,
+					(uint8_t)((value + sample_count / 2) / sample_count));
+				decoder->mean_luma_sums[luma_index] = 0;
+				if (dx + 1 == decoder->out_width)
+					decoder->mean_luma_row_ids[luma_slot] = MEAN_FILTER_UNUSED_ROW;
+			}
+
+			if (source_x + 1 == chroma_x_end && source_y + 1 == chroma_y_end) {
+				uint32_t chroma_x_start = mean_filter_edge(chroma_x * 2, decoder->in_width, decoder->out_width);
+				uint32_t chroma_y_start = mean_filter_edge(chroma_y * 2, decoder->in_height, decoder->out_height);
+				uint32_t chroma_samples = (chroma_x_end - chroma_x_start) * (chroma_y_end - chroma_y_start);
+				uint32_t cb = decoder->mean_cb_sums[chroma_index];
+				uint32_t cr = decoder->mean_cr_sums[chroma_index];
+				mean_filter_store_chroma(decoder, macroblocks, chroma_x, chroma_y,
+					(uint8_t)((cb + chroma_samples / 2) / chroma_samples),
+					(uint8_t)((cr + chroma_samples / 2) / chroma_samples));
+				decoder->mean_cb_sums[chroma_index] = 0;
+				decoder->mean_cr_sums[chroma_index] = 0;
+				if (chroma_x + 1 == chroma_width)
+					decoder->mean_chroma_row_ids[chroma_slot] = MEAN_FILTER_UNUSED_ROW;
+			}
+
+			if (source_x + 1 == source_x_end && dx + 1 < decoder->out_width) {
+				dx++;
+				source_x_end = mean_filter_edge(dx + 1, decoder->in_width, decoder->out_width);
+				if (dx / 2 != chroma_x) {
+					chroma_x = dx / 2;
+					chroma_x_end = mean_filter_edge(min((chroma_x + 1) * 2, decoder->out_width),
+						decoder->in_width, decoder->out_width);
+				}
+			}
+		}
+
+		if (source_y + 1 == source_y_end && dy + 1 < decoder->out_height) {
+			dy++;
+			source_y_end = mean_filter_edge(dy + 1, decoder->in_height, decoder->out_height);
+			if (dy / 2 != chroma_y) {
+				chroma_y = dy / 2;
+				chroma_y_end = mean_filter_edge(min((chroma_y + 1) * 2, decoder->out_height),
+					decoder->in_height, decoder->out_height);
+			}
+		}
+	}
+	return true;
+}
+#endif
+
 static bool _jpg_write(LPC_RESTRICT(const JDEC*) decoder, LPC_RESTRICT(const rgb_t*) input, const JRECT &rect)
 {
 	PROFILER_SCOPE(JPEG_DOWNSCALE);
 
 	uint16_t w = rect.right + 1 - rect.left;
 	uint16_t h = rect.bottom + 1 - rect.top;
+#if FILTRE_MOYENNE
+	if (decoder->mean_filter_enabled)
+		return _jpg_write_mean_filtered(decoder, input, rect, w, h);
+#endif
 	macroblock_t *macroblocks = (macroblock_t*)decoder->device.output;
 
 	unsigned first_x = (rect.left * decoder->downscale_x) >> fp_shift;
@@ -291,12 +484,39 @@ void decode_jpeg(lpc_stream_in_t *stream, uint8_t *out, int width, int height)
 	decoder.out_height = height;
 	decoder.num_mb_x = div_round_up(width, MB_SIZE);
 	decoder.num_mb_y = div_round_up(height, MB_SIZE);
+#if FILTRE_MOYENNE
+	decoder.mean_filter_enabled = false;
+	decoder.mean_luma_row_count = 0;
+	decoder.mean_chroma_row_count = 0;
+	decoder.mean_luma_sums = nullptr;
+	decoder.mean_cb_sums = nullptr;
+	decoder.mean_cr_sums = nullptr;
+	decoder.mean_luma_row_ids = nullptr;
+	decoder.mean_chroma_row_ids = nullptr;
+#endif
 
 	JRESULT jres = jd_prepare(&decoder, work, work_buf_size);
 	LPC_ASSERT(jres == JDR_OK);
+#if FILTRE_MOYENNE
+	if (jres == JDR_OK && decoder.out_width <= decoder.in_width && decoder.out_height <= decoder.in_height &&
+		(decoder.out_width < decoder.in_width || decoder.out_height < decoder.in_height)) {
+		if (mean_filter_init(&decoder)) {
+			memset(out, 0, sizeof(macroblock_t) * decoder.num_mb_x * decoder.num_mb_y);
+		} else {
+			Serial.println("FILTRE_MOYENNE: allocation failed; using the legacy sampler");
+		}
+	}
+#endif
 
 	jres = jd_decomp(&decoder);
+#if FILTRE_MOYENNE
+	mean_filter_release(&decoder);
+#endif
 	lpc_free(work);
+#if FILTRE_MOYENNE
+	if (jres != JDR_OK)
+		Serial.printf("JPEG decode failed: %u\n\r", (unsigned)jres);
+#endif
 	LPC_ASSERT(jres == JDR_OK);
 }
 

@@ -33,6 +33,7 @@ uint8_t encode_lpc3(const char *path_in, const lpc_settings_t &settings);
 char path_c[80];
 char path_lpc[128] = {0};
 uint8_t code_encod = 'H';
+uint16_t val_imS=0, val_widS=0, val_compS=0;
 
 
 // HTML page for SD explorer
@@ -270,32 +271,37 @@ const char sd_explorer_html[] PROGMEM = R"rawliteral(
         }
 
         function compressItem(name) {
-            const format = prompt(
-            'Format (F1, F2, F3 ou F4):\n' +
-            'F1 : 320x240\n' +
-            'F2 : 480x360\n' +
-            'F3 : 640x480\n' +
-            'F4 : 800x600\n' +
-            'F5 : 1024x768',
-            'F4'
-             );
-            const allowedFormats = ['F1', 'F2', 'F3', 'F4', 'F5'];
-            const quality = prompt('Quality:', 50);
-            if (quality >=1 && quality <= 100 && allowedFormats.includes(format)) {
-              const formatNumber = parseInt(format.substring(1), 10);
-              const out = `${formatNumber},${quality}`;  // ex:1,50 ou 2,20
-              const srcPath = joinPath(currentPath, name);
-              fetch(`/setSD?action=7&path=${encodeURIComponent(srcPath)}&fs=SD_MMC&out=${encodeURIComponent(out)}`)
-                  .then(response =>
-                    response.text().then(text => {
-                      if (response.ok) {
-                          loadDirectory(currentPath);
-                      } else {
-                          alert("Erreur compression : code: " + text);
-                      }
-                    })
-                  );
+            const input = prompt(
+                'Largeur,qualité (ex: 800,30 pour 800 px et une qualité de 30)',
+                '800,30'
+            );
+            if (input === null) {
+                return;
             }
+            const match = input.trim().match(/^(\d+)[,.](\d{1,2})$/);
+            if (!match) {
+                alert('Format invalide. Saisissez largeur,qualité, par exemple 800,30.');
+                return;
+            }
+            const width = Number(match[1]);
+            const quality = Number(match[2]);
+            if (!Number.isInteger(width) || width < 2 || width > 2500 || width % 2 !== 0 ||
+                !Number.isInteger(quality) || quality < 1 || quality > 100) {
+                alert('La largeur doit être paire, comprise entre 2 et 2500, et la qualité entre 1 et 100.');
+                return;
+            }
+            const out = `${width},${quality}`;
+            const srcPath = joinPath(currentPath, name);
+            fetch(`/setSD?action=7&path=${encodeURIComponent(srcPath)}&fs=SD_MMC&out=${encodeURIComponent(out)}`)
+                .then(response =>
+                  response.text().then(text => {
+                    if (response.ok) {
+                        loadDirectory(currentPath);
+                    } else {
+                        alert("Erreur compression : code: " + text);
+                    }
+                  })
+                );
         }
         
         document.getElementById('createDir').onclick = () => {
@@ -939,8 +945,37 @@ void server_routes_SDCARD()
       result = 0;
     }
     else if (action == 7)
-    { // 
-        result = 0;
+    { // encode LPC avec une largeur et une qualité personnalisées
+        String params = out;
+        params.trim();
+        int size = 0;
+        int quality = 0;
+        int consumed = 0;
+        char separator[2] = {0};
+        if (params.length() > 8 ||
+            sscanf(params.c_str(), "%d%1[,.]%d%n", &size, separator, &quality, &consumed) != 3 ||
+            params.length() != static_cast<unsigned int>(consumed) ||
+            size < 2 || size > 2500 || size % 2 != 0 ||
+            quality < 1 || quality > 100) {
+          request->send(400, "text/plain", "Invalid width/quality; use 800,30");
+          return;
+        }
+
+      strncpy(path_c, path.c_str(), sizeof(path_c));
+      path_c[sizeof(path_c) - 1] = '\0';
+      code_encod = 0;
+      val_imS = 1;
+      val_widS = size;
+      val_compS = quality;
+      systeme_eve_t evt = { EVENT_ENCODE_LPC, 0 };
+      if (xQueueSendFromISR(eventQueue, &evt, NULL) != pdTRUE)
+      {
+        if (erreur_queue < 5) num_err_queue[erreur_queue] = 3;
+        erreur_queue++;
+        request->send(503, "text/plain", "Encoding queue is full");
+        return;
+      }
+      result = 0;
 
     }
     else if (action == 9)

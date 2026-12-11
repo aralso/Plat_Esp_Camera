@@ -83,11 +83,11 @@ bool global_to_triplet(char global_code, uint8_t &images_code, uint8_t &size_cod
 typedef struct { uint16_t width; uint16_t height; framesize_t cam_code; uint8_t code; } size_entry_t;
 static const size_entry_t size_table[] = {
     {96,   96,   FRAMESIZE_96X96,  0},
-    {160,  120,  FRAMESIZE_QQVGA,  0},
+    {160,  120,  FRAMESIZE_QQVGA,  1},
     {128,  128,  FRAMESIZE_128X128, 1},
     {176,  144,  FRAMESIZE_QCIF,   2},
-    {240,  176,  FRAMESIZE_HQVGA,  3},
-    {240,  240,  FRAMESIZE_240X240,3},
+    {240,  176,  FRAMESIZE_HQVGA,  2},
+    {240,  240,  FRAMESIZE_240X240,2},
     {320,  240,  FRAMESIZE_QVGA,   3},
     {320,  320,  FRAMESIZE_320X320, 3},
     {400,  296,  FRAMESIZE_CIF,    3},
@@ -134,32 +134,32 @@ typedef struct { char gc; uint8_t images; uint8_t size; uint8_t comp; } global_e
 // Unified static table mapping single-char global code to the triplet (images_code, size_code, comp_code)
 // A..Z entries, A fixed to 100 (1,0,0), Z fixed to 789 (7,8,9), intermediates unique.
 static global_entry_t global_table[] = {
-    { 'A', 1, 2, 4 }, // 96-30 : 1,5
-    { 'B', 1, 2, 5 }, // 128-30 : 1,9
-    { 'C', 1, 3, 4 }, // 176-30 : 3,2
-    { 'D', 1, 4, 8 }, // 240-30 : 4,3
-    { 'E', 1, 3, 7 }, // 240-75 : 6
-    { 'F', 1, 4, 3 }, // 480-15 : 8
-    { 'G', 1, 5, 3 }, // 640-15 : 12
-    { 'H', 1, 6, 3 }, // 800-15 : 
-    { 'I', 1, 7, 3 }, // 1024-15 : 
-    { 'J', 1, 7, 6 }, // 640-15 : 
-    { 'K', 1, 7, 8 }, // 1024-15 : pb malloc
-    { 'L', 1, 7, 9 }, // 1600-15 : pb malloc
-    { 'M', 2, 6, 4 },
-    { 'N', 2, 7, 4 },
-    { 'O', 3, 4, 4 },
-    { 'P', 3, 7, 4 },
-    { 'Q', 4, 2, 5 },
-    { 'R', 4, 0, 4 },
-    { 'S', 4, 1, 4 },
-    { 'T', 4, 2, 4 },
-    { 'U', 4, 3, 4 },
-    { 'V', 5, 2, 5 },
-    { 'W', 6, 5, 4 },
-    { 'X', 6, 6, 4 },
-    { 'Y', 7, 7, 4 },
-    { 'Z', 7, 8, 4 }  // 789 (fixed)
+    { 'A', 1, 2, 3 }, // 96-30 : 1,5
+    { 'B', 1, 2, 4 }, // 128-30 : 1,9
+    { 'C', 1, 3, 4 }, // 320-20 : 3,2
+    { 'D', 1, 3, 5 }, // 240-30 : 4,3
+    { 'E', 1, 4, 4 }, // 240-75 : 6
+    { 'F', 1, 4, 5 }, // 480-15 : 8
+    { 'G', 1, 5, 5 }, // 640-15 : 12
+    { 'H', 1, 6, 5 }, // 800-15 : 
+    { 'I', 1, 7, 6 }, // 1024-15 : 
+    { 'J', 2, 3, 5 }, // 640-15 : 
+    { 'K', 2, 4, 5 }, // 1024-15 : pb malloc
+    { 'L', 2, 5, 6 }, // 1600-15 : pb malloc
+    { 'M', 2, 6, 6 },
+    { 'N', 3, 3, 5 },
+    { 'O', 3, 4, 5 },
+    { 'P', 3, 6, 6 },
+    { 'Q', 4, 3, 5 },
+    { 'R', 4, 5, 6 },
+    { 'S', 5, 3, 5 },
+    { 'T', 5, 4, 5 },
+    { 'U', 5, 5, 5 },
+    { 'V', 6, 3, 5 },
+    { 'W', 6, 5, 5 },
+    { 'X', 7, 3, 5 },
+    { 'Y', 7, 5, 6 },
+    { 'Z', 8, 4, 6 }  // 789 (fixed)
 };
 static const size_t global_table_count = sizeof(global_table)/sizeof(global_table[0]);
 
@@ -570,7 +570,7 @@ uint8_t reduc_image(fs::FS &fs, uint8_t* jpg_buf, size_t fileSize, const char *p
     if (log_detail >= 3) printMemoryStatus();
 
       // --- 5. resize simple (nearest neighbor) ---
-    for (int y = 0; y < new_h; y++) {
+   /* for (int y = 0; y < new_h; y++) {
         vTaskDelay(1);
         for (int x = 0; x < new_w; x++) {
 
@@ -583,8 +583,63 @@ uint8_t reduc_image(fs::FS &fs, uint8_t* jpg_buf, size_t fileSize, const char *p
                 3
             );
         }
-    }
+    }*/
 
+    // alternative 5 : moyenne pondérer : filtre box
+    for (int y = 0; y < new_h; y++) {
+
+        vTaskDelay(1);
+
+        // Zone verticale correspondante dans l'image source
+        int y0 = y * h;
+        int y1 = (y + 1) * h;
+
+        int sy_start = y0 / new_h;
+        int sy_end = (y1 + new_h - 1) / new_h;
+
+        for (int x = 0; x < new_w; x++) {
+
+            // Zone horizontale correspondante
+            int x0 = x * w;
+            int x1 = (x + 1) * w;
+
+            int sx_start = x0 / new_w;
+            int sx_end = (x1 + new_w - 1) / new_w;
+
+            uint64_t sum_r = 0;
+            uint64_t sum_g = 0;
+            uint64_t sum_b = 0;
+
+            for (int sy = sy_start; sy < sy_end; sy++) {
+
+                int wy = min((sy + 1) * new_h, y1)
+                    - max(sy * new_h, y0);
+
+                for (int sx = sx_start; sx < sx_end; sx++) {
+
+                    int wx = min((sx + 1) * new_w, x1)
+                        - max(sx * new_w, x0);
+
+                    int weight = wx * wy;
+
+                    size_t src = (sy * w + sx) * 3;
+
+                    sum_r += rgb_buf[src]     * (uint64_t)weight;
+                    sum_g += rgb_buf[src + 1] * (uint64_t)weight;
+                    sum_b += rgb_buf[src + 2] * (uint64_t)weight;
+                }
+            }
+
+            // Surface totale correspondant au pixel destination
+            uint64_t total = (uint64_t)w * h;
+
+            size_t dst = (y * new_w + x) * 3;
+
+            rgb_small[dst]     = (sum_r + total / 2) / total;
+            rgb_small[dst + 1] = (sum_g + total / 2) / total;
+            rgb_small[dst + 2] = (sum_b + total / 2) / total;
+        }
+    }
     free(rgb_buf);
 
     // --- 6. créer nom sortie ---
