@@ -1065,6 +1065,11 @@ uint8_t requete_action_appli(const char *reg, uint16_t data)
       strcpy(buffer_dmp, "Ok debut video");
     }
 
+  if (strcmp(reg, "Tel") == 0)
+  {
+     envoi_message_telegram();
+  }
+
   if (strcmp(reg, "Tin") == 0)
     {
       res=0;

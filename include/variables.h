@@ -384,6 +384,7 @@ uint8_t capture_video_sd();
 uint8_t capture_photo_sd();
 uint8_t encodeFile();
 uint8_t decodeFile();
+void envoi_message_telegram();
 
 uint8_t  setup_camera();
 void server_routes_camera();

@@ -1926,8 +1926,7 @@ static uint8_t parametre_lire(uint8_t id, char *value, size_t valueSize)
 {
   Param *parameter = findParameterByOrder(id);
   if ((parameter == nullptr) || (parameter->var == nullptr) ||
-      (value == nullptr) || (valueSize == 0) ||
-      parameter->order == 63 || parameter->order == 64)
+      (value == nullptr) || (valueSize == 0))
     return 1;
 
   int written = -1;
@@ -1961,9 +1960,20 @@ static uint8_t parametre_lire(uint8_t id, char *value, size_t valueSize)
       size_t length = 0;
       while ((length < parameter->size) && (stored[length] != '\0'))
         ++length;
-      if ((length == parameter->size) || (length >= valueSize))
+      if (length == parameter->size)
         return 1;
-      memcpy(value, stored, length + 1);
+      size_t visibleLength = length;
+      size_t maxVisibleLength = length;
+      if (parameter->order == 63 || parameter->order == 65)
+        maxVisibleLength = 3;
+      else if (parameter->order == 64)
+        maxVisibleLength = 5;
+      if (visibleLength > maxVisibleLength)
+        visibleLength = maxVisibleLength;
+      if (visibleLength >= valueSize)
+        return 1;
+      memcpy(value, stored, visibleLength);
+      value[visibleLength] = '\0';
       return 0;
     }
     case IP: {

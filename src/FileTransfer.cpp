@@ -1880,6 +1880,172 @@ static bool validTelegramTokenParts()
   return true;
 }
 
+static bool sendMsgToTelegram(const char *message)
+{
+  if (message == nullptr || message[0] == '\0')
+  {
+    Serial.println("[TELEGRAM] Invalid message");
+    return false;
+  }
+
+  const size_t messageLength = strlen(message);
+  if (messageLength > 4096)
+  {
+    Serial.println("[TELEGRAM] Message exceeds Telegram limit");
+    return false;
+  }
+
+  if (!validTelegramTokenParts() || !validTelegramChatId(chat_id))
+  {
+    Serial.println("[TELEGRAM] Configuration incomplete or invalid");
+    return false;
+  }
+
+  char botToken[48];
+  const int tokenLength = snprintf(botToken, sizeof(botToken), "%s:%s",
+                                  tel_token1, tel_token2);
+  if (tokenLength <= 0 ||
+      static_cast<size_t>(tokenLength) >= sizeof(botToken))
+  {
+    Serial.println("[TELEGRAM] Bot token length invalid");
+    return false;
+  }
+  String body;
+  if (!body.reserve(16 + strlen(chat_id) + 3 * messageLength))
+  {
+    Serial.println("[TELEGRAM] Cannot allocate message request");
+    return false;
+  }
+  body = "chat_id=";
+  body += chat_id;
+  body += "&text=";
+  const char hex[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < messageLength; ++i)
+  {
+    const unsigned char character =
+        static_cast<unsigned char>(message[i]);
+    const bool unreserved =
+        (character >= 'A' && character <= 'Z') ||
+        (character >= 'a' && character <= 'z') ||
+        (character >= '0' && character <= '9') ||
+        character == '-' || character == '_' ||
+        character == '.' || character == '~';
+    if (unreserved)
+    {
+      body += static_cast<char>(character);
+    }
+    else
+    {
+      body += '%';
+      body += hex[character >> 4];
+      body += hex[character & 0x0F];
+    }
+  }
+
+  if (body.length() > INT_MAX)
+  {
+    Serial.println("[TELEGRAM] Message request is too large");
+    return false;
+  }
+
+  String url = "https://api.telegram.org/bot";
+  url += botToken;
+  url += "/sendMessage";
+  Serial.printf("[TELEGRAM] Request URL: %s\n\r", url.c_str());
+  Serial.printf("[TELEGRAM] Request method: POST\n\r");
+  Serial.printf(
+      "[TELEGRAM] Request header: Content-Type: "
+      "application/x-www-form-urlencoded\n\r");
+  Serial.printf("[TELEGRAM] Request header: Content-Length: %lu\n\r",
+                static_cast<unsigned long>(body.length()));
+  Serial.printf("[TELEGRAM] Request body: %s\n\r", body.c_str());
+
+  esp_http_client_config_t config = {};
+  config.url = url.c_str();
+  config.timeout_ms = 30000;
+  config.crt_bundle_attach = esp_crt_bundle_attach;
+
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (client == nullptr)
+  {
+    Serial.println("[TELEGRAM] HTTP client initialization failed");
+    return false;
+  }
+
+  const char *failureStage = "setting POST method";
+  esp_err_t clientError = esp_http_client_set_method(client, HTTP_METHOD_POST);
+  if (clientError == ESP_OK)
+  {
+    failureStage = "setting Content-Type";
+    clientError = esp_http_client_set_header(
+        client, "Content-Type", "application/x-www-form-urlencoded");
+  }
+  if (clientError == ESP_OK)
+  {
+    failureStage = "opening HTTP request";
+    clientError = esp_http_client_open(
+        client, static_cast<int>(body.length()));
+  }
+  bool requestOk = clientError == ESP_OK;
+
+  if (requestOk)
+  {
+    failureStage = "writing request body";
+    requestOk = telegramWriteAll(client, body.c_str(), body.length());
+  }
+
+  int statusCode = 0;
+  if (requestOk)
+  {
+    failureStage = "reading response headers";
+    if (esp_http_client_fetch_headers(client) < 0)
+      requestOk = false;
+    statusCode = esp_http_client_get_status_code(client);
+  }
+
+  char responseBody[257];
+  size_t responseLength = 0;
+  if (requestOk && statusCode != 200)
+  {
+    while (responseLength < sizeof(responseBody) - 1)
+    {
+      const int bytesRead = esp_http_client_read(
+          client, responseBody + responseLength,
+          sizeof(responseBody) - 1 - responseLength);
+      if (bytesRead <= 0)
+        break;
+      responseLength += static_cast<size_t>(bytesRead);
+    }
+    responseBody[responseLength] = '\0';
+  }
+
+  esp_http_client_close(client);
+  esp_http_client_cleanup(client);
+
+  const bool sent = requestOk && statusCode == 200;
+  if (sent)
+  {
+    if (log_detail >= 3) Serial.println("[TELEGRAM] Message sent");
+  }
+  else if (!requestOk)
+  {
+    if (clientError != ESP_OK)
+      Serial.printf("[TELEGRAM] Request failed while %s (error %d)\n\r",
+                    failureStage, static_cast<int>(clientError));
+    else
+      Serial.printf("[TELEGRAM] Request failed while %s\n\r", failureStage);
+  }
+  else
+  {
+    Serial.printf("[TELEGRAM] Message send failed (HTTP %d)\n\r", statusCode);
+    if (responseLength > 0)
+      Serial.printf("[TELEGRAM] API response: %s\n\r", responseBody);
+    else
+      Serial.println("[TELEGRAM] API response body unavailable");
+  }
+  return sent;
+}
+
 static void telegramFilename(const char *path, char *filename, size_t size)
 {
   if (filename == nullptr || size == 0)
@@ -2061,6 +2227,7 @@ static bool sendFileToTelegram(const char *path, const char *message)
   return sent;
 }
 
+
 void traiter_reception_fichier_lora_event(const char *finalPath)
 {
   // Point d'entree applicatif appele apres renommage reussi du fichier final.
@@ -2075,4 +2242,9 @@ void traiter_reception_fichier_lora_event(const char *finalPath)
     char message[96];
     snprintf(message, sizeof(message), "Detection Catalane : %s", filename);
     sendFileToTelegram(finalPath, message);
+}
+
+void envoi_message_telegram()
+{
+  sendMsgToTelegram("Test Catalane : ");
 }
