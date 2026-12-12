@@ -1,10 +1,19 @@
 #include <Arduino.h>
 #include <ctype.h>
+#include <limits.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+
 #include "variables.h"
 #include "SDMMC.h"
+
+char tel_token1[11];
+char tel_token2[36];
+char chat_id[21];
 
 // en SF12 : Transfert d'un fichier de 1060octets en 72 secondes (12 chunks) = 15 oct/sec
 // en SF7 : 470 oct/s
@@ -1824,6 +1833,234 @@ bool traitement_fichier_lora(St_Message_t *message)
   return true;
 }
 
+static bool telegramWriteAll(esp_http_client_handle_t client,
+                             const char *data, size_t length)
+{
+  while (length > 0)
+  {
+    const int written = esp_http_client_write(
+        client, data, static_cast<int>(length));
+    if (written <= 0)
+      return false;
+    data += written;
+    length -= static_cast<size_t>(written);
+  }
+  return true;
+}
+
+static bool validTelegramChatId(const char *value)
+{
+  if (value == nullptr || value[0] == '\0')
+    return false;
+
+  const char *digit = value;
+  if (*digit == '-')
+    ++digit;
+  if (*digit == '\0')
+    return false;
+  for (; *digit != '\0'; ++digit)
+    if (*digit < '0' || *digit > '9')
+      return false;
+  return true;
+}
+
+static bool validTelegramTokenParts()
+{
+  if (tel_token1[0] == '\0' || tel_token2[0] == '\0')
+    return false;
+
+  for (const char *digit = tel_token1; *digit != '\0'; ++digit)
+    if (*digit < '0' || *digit > '9')
+      return false;
+  for (const char *character = tel_token2;
+       *character != '\0'; ++character)
+    if (!isalnum(static_cast<unsigned char>(*character)) &&
+        *character != '_' && *character != '-')
+      return false;
+  return true;
+}
+
+static void telegramFilename(const char *path, char *filename, size_t size)
+{
+  if (filename == nullptr || size == 0)
+    return;
+
+  const char *name = strrchr(path, '/');
+  name = name ? name + 1 : path;
+  size_t index = 0;
+  while (name[index] != '\0' && index + 1 < size)
+  {
+    const unsigned char c = static_cast<unsigned char>(name[index]);
+    filename[index] = (isalnum(c) || c == '.' || c == '-' || c == '_')
+        ? static_cast<char>(c)
+        : '_';
+    ++index;
+  }
+  if (index == 0)
+  {
+    strncpy(filename, "file", size - 1);
+    index = (size - 1 < 4) ? size - 1 : 4;
+  }
+  filename[index] = '\0';
+}
+
+static bool sendFileToTelegram(const char *path, const char *message)
+{
+  if (path == nullptr || path[0] == '\0')
+  {
+    Serial.println("[TELEGRAM] Invalid file path");
+    return false;
+  }
+  if (message == nullptr)
+  {
+    Serial.println("[TELEGRAM] Invalid caption");
+    return false;
+  }
+
+  const char *extension = strrchr(path, '.');
+  const bool isJpeg = extension != nullptr &&
+      (strcasecmp(extension, ".jpg") == 0 ||
+       strcasecmp(extension, ".jpeg") == 0);
+  if (!isJpeg)
+  {
+    Serial.println("[TELEGRAM] Non-JPEG file skipped");
+    return false;
+  }
+
+  if (!validTelegramTokenParts() || !validTelegramChatId(chat_id))
+  {
+    Serial.println("[TELEGRAM] Configuration incomplete or invalid");
+    return false;
+  }
+
+  char botToken[48];
+  const int tokenLength = snprintf(botToken, sizeof(botToken), "%s:%s",
+                                  tel_token1, tel_token2);
+  if (tokenLength <= 0 ||
+      static_cast<size_t>(tokenLength) >= sizeof(botToken))
+  {
+    Serial.println("[TELEGRAM] Bot token length invalid");
+    return false;
+  }
+
+  File file = SD_MMC.open(path, FILE_READ);
+  if (!file)
+  {
+    Serial.printf("[TELEGRAM] Cannot open received file: %s\n\r", path);
+    return false;
+  }
+
+  const size_t fileSize = file.size();
+  if (fileSize == 0)
+  {
+    file.close();
+    Serial.println("[TELEGRAM] Received file is empty");
+    return false;
+  }
+
+  char filename[64];
+  telegramFilename(path, filename, sizeof(filename));
+  const String boundary = "----ESP32LoraFileBoundary";
+  String prefix;
+  prefix.reserve(256 + strlen(chat_id) + strlen(filename) + strlen(message));
+  prefix += "--";
+  prefix += boundary;
+  prefix += "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
+  prefix += chat_id;
+  prefix += "\r\n--";
+  prefix += boundary;
+  prefix += "\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n";
+  prefix += message;
+  prefix += "\r\n--";
+  prefix += boundary;
+  prefix += "\r\nContent-Disposition: form-data; name=\"photo";
+  prefix += "\"; filename=\"";
+  prefix += filename;
+  prefix += "\"\r\nContent-Type: image/jpeg\r\n\r\n";
+  String suffix = "\r\n--";
+  suffix += boundary;
+  suffix += "--\r\n";
+  const uint64_t contentLength =
+      static_cast<uint64_t>(prefix.length()) + fileSize + suffix.length();
+  if (contentLength > INT_MAX)
+  {
+    file.close();
+    Serial.println("[TELEGRAM] Multipart request is too large");
+    return false;
+  }
+
+  char contentType[96];
+  snprintf(contentType, sizeof(contentType),
+           "multipart/form-data; boundary=%s", boundary.c_str());
+  String url = "https://api.telegram.org/bot";
+  url += botToken;
+  url += "/";
+  url += "sendPhoto";
+  esp_http_client_config_t config = {};
+  config.url = url.c_str();
+  config.timeout_ms = 30000;
+  config.crt_bundle_attach = esp_crt_bundle_attach;
+
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (client == nullptr)
+  {
+    file.close();
+    Serial.println("[TELEGRAM] HTTP client initialization failed");
+    return false;
+  }
+
+  bool requestOk =
+      esp_http_client_set_method(client, HTTP_METHOD_POST) == ESP_OK &&
+      esp_http_client_set_header(client, "Content-Type", contentType) == ESP_OK &&
+      esp_http_client_open(client, static_cast<int>(contentLength)) == ESP_OK;
+
+  if (requestOk)
+    requestOk = telegramWriteAll(client, prefix.c_str(), prefix.length());
+
+  uint8_t buffer[1024];
+  size_t fileSent = 0;
+  while (requestOk && fileSent < fileSize)
+  {
+    const size_t remaining = fileSize - fileSent;
+    const size_t toRead = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+    const size_t bytesRead = file.read(buffer, toRead);
+    if (bytesRead == 0)
+    {
+      requestOk = false;
+      break;
+    }
+    requestOk = telegramWriteAll(
+        client, reinterpret_cast<const char *>(buffer), bytesRead);
+    fileSent += bytesRead;
+  }
+
+  if (requestOk)
+    requestOk = telegramWriteAll(client, suffix.c_str(), suffix.length());
+
+  int statusCode = 0;
+  if (requestOk)
+  {
+    esp_http_client_fetch_headers(client);
+    statusCode = esp_http_client_get_status_code(client);
+  }
+
+  esp_http_client_close(client);
+  esp_http_client_cleanup(client);
+  file.close();
+
+  const bool sent = requestOk && statusCode == 200;
+  if (sent)
+  {
+    if (log_detail >= 2)
+      Serial.printf("[TELEGRAM] File sent: %s\n\r", filename);
+  }
+  else
+  {
+    Serial.printf("[TELEGRAM] File upload failed (HTTP %d)\n\r", statusCode);
+  }
+  return sent;
+}
+
 void traiter_reception_fichier_lora_event(const char *finalPath)
 {
   // Point d'entree applicatif appele apres renommage reussi du fichier final.
@@ -1831,4 +2068,11 @@ void traiter_reception_fichier_lora_event(const char *finalPath)
                 (finalPath != NULL && finalPath[0] != '\0')
                     ? finalPath
                     : "(chemin indisponible)");
+
+    char filename[64];
+    telegramFilename(finalPath != nullptr ? finalPath : "", filename,
+                     sizeof(filename));
+    char message[96];
+    snprintf(message, sizeof(message), "Detection Catalane : %s", filename);
+    sendFileToTelegram(finalPath, message);
 }

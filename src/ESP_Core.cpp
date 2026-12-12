@@ -1775,10 +1775,15 @@ uint8_t verif_read(Param &p)
 
     case STR: {
       char* ptr = (char*)p.var;
+      if (ptr == nullptr || p.size == 0)
+        return 1;
+      const char *defaultValue = p.def_str ? p.def_str : "";
+      const size_t maxLen = p.size - 1;
       if (strlen(ptr) == 0 || strlen(ptr) >= p.size) {
-        strncpy(ptr, p.def_str, p.size - 1);
-        ptr[p.size - 1] = '\0';
-        Serial.printf("****RAZ parametre %s : defaut %s\n\r", p.key, ptr);
+        strncpy(ptr, defaultValue, maxLen);
+        ptr[maxLen] = '\0';
+        if (p.order != 63 && p.order != 64)
+          Serial.printf("****RAZ parametre %s : defaut %s\n\r", p.key, ptr);
         return 1;
       }
       return 0;
@@ -1869,29 +1874,34 @@ uint8_t nvs_read(Param &p) {
 
       // =========================
       case STR: {
-        String v = preferences_nvs.getString(p.key, "");
-
         char* ptr = (char*)p.var;
+        if (ptr == nullptr || p.size == 0 || p.key == nullptr)
+          return 1;
+        const char *defaultValue = p.def_str ? p.def_str : "";
+        const size_t maxLen = p.size - 1;
+        String v = preferences_nvs.getString(p.key, "");
 
         // 1) vide = probablement jamais initialisé ou erreur
         if ((v.length() == 0) || v.length() >= p.size)
         {
-          v = String(p.def_str);
+          v = String(defaultValue);
 
           preferences_nvs.putString(p.key, v);
 
-          strncpy(ptr, p.def_str, 31);
-          ptr[31] = '\0';
+          strncpy(ptr, defaultValue, maxLen);
+          ptr[maxLen] = '\0';
 
-          Serial.printf("****RAZ NVS parametre %s : defaut %s\n\r", p.key, ptr);
+          if (p.order != 63 && p.order != 64)
+            Serial.printf("****RAZ NVS parametre %s : defaut %s\n\r", p.key, ptr);
           return 1;
         }
 
         // copie OK
-        strncpy(ptr, v.c_str(), p.size - 1);
-        ptr[p.size - 1] = '\0';
+        strncpy(ptr, v.c_str(), maxLen);
+        ptr[maxLen] = '\0';
 
-        if (log_detail>=3) Serial.printf("parametre %s : valeur %s\n\r", p.key, ptr);
+        if (log_detail >= 3 && p.order != 63 && p.order != 64)
+          Serial.printf("parametre %s : valeur %s\n\r", p.key, ptr);
         return 0;
       }
 
@@ -1916,7 +1926,8 @@ static uint8_t parametre_lire(uint8_t id, char *value, size_t valueSize)
 {
   Param *parameter = findParameterByOrder(id);
   if ((parameter == nullptr) || (parameter->var == nullptr) ||
-      (value == nullptr) || (valueSize == 0))
+      (value == nullptr) || (valueSize == 0) ||
+      parameter->order == 63 || parameter->order == 64)
     return 1;
 
   int written = -1;
@@ -3979,7 +3990,8 @@ uint8_t requete_Set_Action(const char *reg, uint16_t data)
     {
       res=0;
       for (size_t i = 0; i < PARAMS_COUNT; ++i) {
-        if (PARAMS[i].key && PARAMS[i].key[0] != '\0') {
+        if (PARAMS[i].key && PARAMS[i].key[0] != '\0' &&
+            PARAMS[i].order != 63 && PARAMS[i].order != 64) {
           switch (PARAMS[i].type) {
             case U8:
               Serial.printf("parametre %s : %u\n\r", PARAMS[i].key, *(uint8_t*)PARAMS[i].var);

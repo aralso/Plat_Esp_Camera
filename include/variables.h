@@ -222,6 +222,9 @@ extern char mdp_routeur[];
 extern uint8_t websocket_on;
 extern char ip_websocket[];
 extern uint8_t id_websocket;
+extern char tel_token1[];
+extern char tel_token2[];
+extern char chat_id[];
 
 extern uint8_t cap_nb_images;
 extern uint8_t cap_interval_dsec;

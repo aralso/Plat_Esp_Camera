@@ -64,6 +64,10 @@ Param PARAMS[] = {
   {"WSId", 59, U8, 0, 9, 9, 0,nullptr, &id_websocket, 0},                 // 1, 2, 3
   {"MacGW", 61, STR, 0, 0, 0, 0,"00:00:00:00:00:00", mac_gw_str, 20},      // adresse mac gateway
   {"ipSrv", 62, IP, 0, 0xFFFFFFFFu, 192, 0, nullptr, ip_serveur, 4},       // adresse IP du serveur
+  {"toke1", 63, STR, 0, 0, 0, 0, nullptr, tel_token1, 11},       // token1 tel
+  {"toke2", 64, STR, 0, 0, 0, 0, nullptr, tel_token2, 36},       // token2 tel
+  {"chatId", 65, STR, 0, 0, 0, 0, nullptr, chat_id, 21},       // chatId tel
+
 
   {"Test", 78, U16, 0, 60000, 100, 0, nullptr, &val_test, 0},             // registre 78 : Valeur test, pour essais)
 
