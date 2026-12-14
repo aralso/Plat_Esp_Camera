@@ -118,6 +118,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 </head>
 <body>
     <h2>Camera</h2>
+    <p><a href="/Surveillance">Surveillance</a></p>
     <h3></h3>
     <section class="main">
       <div id="logo">
@@ -495,7 +496,8 @@ const char index_html[] PROGMEM = R"rawliteral(
                   59 : websock id<br>
                   60 : (L)adresse Mac module<br>
                   61 : adresse Mac GW<br>
-    
+                  165: nom adresse 'A'<br>
+                  197 : nom adresse 'a'<br>    
 
             <div>
             <h1>Log erreurs: 1(Tint) 2(Text) 3(heure)..</h1>
@@ -1109,7 +1111,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       const query = `${baseHost}/Set?type=5&reg=${encodeURIComponent(reg)}&val=${value}`;
 
       const resultA = document.getElementById('actionResult');
-      resultA.textContent = 'Envoi en cours…';
+      resultA.textContent = 'Envoi en cours.';
 
       fetch(query)
          .then(response => response.text())

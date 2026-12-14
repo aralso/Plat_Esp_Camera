@@ -11,7 +11,12 @@ gauche : reset, TX(43), Rx(44), 19(usb), 20(usb), 0, GND, 3V3
 droite 41, 40(sd), 39(sd), 38(sd), 47, 14, gnd, 5V
 Nov 2026 :
 Ram : 29.2% (used 95700 bytes from 327680 bytes)
-Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
+Flash Node: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
+Flash Gateway:
+
+Messages : 
+WLDx : Liste des détections
+
 */
 #include <Arduino.h>
 #include <ctype.h>
@@ -19,6 +24,7 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
+#include <math.h>
 
 #include "variables.h"
 #include <WiFi.h>
@@ -26,8 +32,12 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 #include <esp_now.h>
 #include <Preferences.h>  // pour nvs eeprom
 #include <ArduinoJson.h>
+#include <ESPAsyncWebServer.h>
 #include <HTTPClient.h>
 #include <DHT.h>
+#include "surveillance.h"
+
+extern AsyncWebServer server;
 
 #define NB_DETECT_PIR 30
 
@@ -115,6 +125,292 @@ struct liste_detection_s
 
 uint8_t index_detection=0;
 liste_detection_s liste_detection[NB_DETECT_PIR];
+
+static constexpr uint8_t SURVEILLANCE_MAX_SHAPES = 10;
+static constexpr uint8_t SURVEILLANCE_HISTOGRAM_BINS = 12;
+
+struct surveillance_capteur_s
+{
+  uint8_t adresse;
+  float x;
+  float y;
+};
+
+struct surveillance_forme_s
+{
+  uint8_t type;
+  float x1;
+  float y1;
+  float x2;
+  float y2;
+  float rayon;
+  float largeur;
+  float hauteur;
+};
+
+enum : uint8_t
+{
+  SURVEILLANCE_LINE,
+  SURVEILLANCE_CIRCLE,
+  SURVEILLANCE_RECT
+};
+
+static float surveillance_largeur = 1000.0f;
+static float surveillance_hauteur = 700.0f;
+static surveillance_capteur_s surveillance_capteurs[NB_NODES] = {};
+static surveillance_forme_s surveillance_formes[SURVEILLANCE_MAX_SHAPES] = {};
+static uint8_t surveillance_nb_capteurs = 0;
+static uint8_t surveillance_nb_formes = 0;
+static bool surveillance_carte_chargee = false;
+
+#ifdef SDCARD
+static bool surveillance_nombre_json(JsonVariantConst valeur, float &resultat)
+{
+  if (valeur.isNull() || valeur.is<bool>() || valeur.is<const char *>() ||
+      valeur.is<JsonArrayConst>() || valeur.is<JsonObjectConst>())
+    return false;
+
+  resultat = valeur.as<float>();
+  return isfinite(resultat);
+}
+
+static bool charger_carte_capteurs(void)
+{
+  const char *chemin = "/carte_capteurs";
+  if (!SD_MMC.exists(chemin))
+  {
+    if (log_detail >= 1)
+      Serial.printf("[SURVEILLANCE] Fichier %s absent\n\r", chemin);
+    return false;
+  }
+
+  File fichier = SD_MMC.open(chemin, FILE_READ);
+  if (!fichier)
+  {
+    Serial.printf("[SURVEILLANCE] Erreur ouverture de %s\n\r", chemin);
+    return false;
+  }
+
+  DynamicJsonDocument document(4096);
+  const DeserializationError erreur = deserializeJson(document, fichier);
+  fichier.close();
+  if (erreur)
+  {
+    Serial.printf("[SURVEILLANCE] JSON invalide: %s\n\r", erreur.c_str());
+    return false;
+  }
+
+  float largeur;
+  float hauteur;
+  if (!surveillance_nombre_json(document["width"], largeur) ||
+      !surveillance_nombre_json(document["height"], hauteur) ||
+      largeur <= 0.0f || hauteur <= 0.0f ||
+      !document["sensors"].is<JsonArrayConst>() ||
+      !document["shapes"].is<JsonArrayConst>())
+  {
+    Serial.printf("[SURVEILLANCE] Structure invalide dans %s\n\r", chemin);
+    return false;
+  }
+
+  JsonArrayConst capteurs = document["sensors"].as<JsonArrayConst>();
+  JsonArrayConst formes = document["shapes"].as<JsonArrayConst>();
+  if (capteurs.size() > NB_NODES || formes.size() > SURVEILLANCE_MAX_SHAPES)
+  {
+    Serial.println("[SURVEILLANCE] Trop de capteurs ou de formes");
+    return false;
+  }
+
+  surveillance_capteur_s nouveaux_capteurs[NB_NODES] = {};
+  surveillance_forme_s nouvelles_formes[SURVEILLANCE_MAX_SHAPES] = {};
+  uint8_t nombre_capteurs = 0;
+  uint8_t nombre_formes = 0;
+
+  for (JsonVariantConst valeur_capteur : capteurs)
+  {
+    if (!valeur_capteur.is<JsonObjectConst>())
+    {
+      Serial.println("[SURVEILLANCE] Entree capteur invalide");
+      return false;
+    }
+
+    JsonObjectConst capteur = valeur_capteur.as<JsonObjectConst>();
+    const char *adresse = capteur["address"] | "";
+    surveillance_capteur_s &nouveau = nouveaux_capteurs[nombre_capteurs];
+    if (strlen(adresse) != 1 ||
+        !surveillance_nombre_json(capteur["x"], nouveau.x) ||
+        !surveillance_nombre_json(capteur["y"], nouveau.y) ||
+        nouveau.x < 0.0f || nouveau.x > largeur ||
+        nouveau.y < 0.0f || nouveau.y > hauteur)
+    {
+      Serial.println("[SURVEILLANCE] Coordonnees ou adresse capteur invalides");
+      return false;
+    }
+
+    nouveau.adresse = static_cast<uint8_t>(adresse[0]);
+    for (uint8_t i = 0; i < nombre_capteurs; ++i)
+    {
+      if (nouveaux_capteurs[i].adresse == nouveau.adresse)
+      {
+        Serial.println("[SURVEILLANCE] Adresse capteur dupliquee");
+        return false;
+      }
+    }
+    ++nombre_capteurs;
+  }
+
+  for (JsonVariantConst valeur_forme : formes)
+  {
+    if (!valeur_forme.is<JsonObjectConst>())
+    {
+      Serial.println("[SURVEILLANCE] Entree forme invalide");
+      return false;
+    }
+
+    JsonObjectConst forme = valeur_forme.as<JsonObjectConst>();
+    const char *type = forme["type"] | "";
+    surveillance_forme_s &nouvelle = nouvelles_formes[nombre_formes];
+
+    if (strcmp(type, "line") == 0)
+    {
+      nouvelle.type = SURVEILLANCE_LINE;
+      if (!surveillance_nombre_json(forme["x1"], nouvelle.x1) ||
+          !surveillance_nombre_json(forme["y1"], nouvelle.y1) ||
+          !surveillance_nombre_json(forme["x2"], nouvelle.x2) ||
+          !surveillance_nombre_json(forme["y2"], nouvelle.y2) ||
+          nouvelle.x1 < 0.0f || nouvelle.x1 > largeur ||
+          nouvelle.x2 < 0.0f || nouvelle.x2 > largeur ||
+          nouvelle.y1 < 0.0f || nouvelle.y1 > hauteur ||
+          nouvelle.y2 < 0.0f || nouvelle.y2 > hauteur)
+      {
+        Serial.println("[SURVEILLANCE] Ligne invalide");
+        return false;
+      }
+    }
+    else if (strcmp(type, "circle") == 0)
+    {
+      nouvelle.type = SURVEILLANCE_CIRCLE;
+      if (!surveillance_nombre_json(forme["x"], nouvelle.x1) ||
+          !surveillance_nombre_json(forme["y"], nouvelle.y1) ||
+          !surveillance_nombre_json(forme["r"], nouvelle.rayon) ||
+          nouvelle.x1 < 0.0f || nouvelle.x1 > largeur ||
+          nouvelle.y1 < 0.0f || nouvelle.y1 > hauteur ||
+          nouvelle.rayon <= 0.0f)
+      {
+        Serial.println("[SURVEILLANCE] Cercle invalide");
+        return false;
+      }
+    }
+    else if (strcmp(type, "rect") == 0)
+    {
+      nouvelle.type = SURVEILLANCE_RECT;
+      if (!surveillance_nombre_json(forme["x"], nouvelle.x1) ||
+          !surveillance_nombre_json(forme["y"], nouvelle.y1) ||
+          !surveillance_nombre_json(forme["w"], nouvelle.largeur) ||
+          !surveillance_nombre_json(forme["h"], nouvelle.hauteur) ||
+          nouvelle.x1 < 0.0f || nouvelle.x1 + nouvelle.largeur > largeur ||
+          nouvelle.y1 < 0.0f || nouvelle.y1 + nouvelle.hauteur > hauteur ||
+          nouvelle.largeur <= 0.0f || nouvelle.hauteur <= 0.0f)
+      {
+        Serial.println("[SURVEILLANCE] Rectangle invalide");
+        return false;
+      }
+    }
+    else
+    {
+      Serial.println("[SURVEILLANCE] Type de forme inconnu");
+      return false;
+    }
+    ++nombre_formes;
+  }
+
+  surveillance_largeur = largeur;
+  surveillance_hauteur = hauteur;
+  memset(surveillance_capteurs, 0, sizeof(surveillance_capteurs));
+  memset(surveillance_formes, 0, sizeof(surveillance_formes));
+  memcpy(surveillance_capteurs, nouveaux_capteurs,
+         nombre_capteurs * sizeof(surveillance_capteur_s));
+  memcpy(surveillance_formes, nouvelles_formes,
+         nombre_formes * sizeof(surveillance_forme_s));
+  surveillance_nb_capteurs = nombre_capteurs;
+  surveillance_nb_formes = nombre_formes;
+  surveillance_carte_chargee = true;
+  if (log_detail >= 1)
+    Serial.printf("[SURVEILLANCE] Carte chargee: %u capteur(s), %u forme(s)\n\r",
+                  static_cast<unsigned>(surveillance_nb_capteurs),
+                  static_cast<unsigned>(surveillance_nb_formes));
+  return true;
+}
+#endif
+
+#ifdef SDCARD
+void lecture_liste_detection(void)
+{
+  memset(liste_detection, 0, sizeof(liste_detection));
+  index_detection = 0;
+
+  const char *chemin = "/detection/detections_pir";
+  if (!SD_MMC.exists(chemin))
+  {
+    if (log_detail >= 2)
+      Serial.println("[DETECTION] Aucun historique sur la carte SD");
+    return;
+  }
+
+  File fichier = SD_MMC.open(chemin, FILE_READ);
+  if (!fichier)
+  {
+    Serial.println("[DETECTION] Erreur ouverture du fichier d'historique");
+    return;
+  }
+
+  const size_t taille_enregistrement = sizeof(liste_detection_s);
+  const size_t taille_fichier = fichier.size();
+  const size_t taille_complete =
+      taille_fichier - (taille_fichier % taille_enregistrement);
+  const size_t nombre_enregistrements = taille_complete / taille_enregistrement;
+  const size_t a_charger =
+      nombre_enregistrements < NB_DETECT_PIR
+          ? nombre_enregistrements
+          : NB_DETECT_PIR;
+  const size_t debut = (nombre_enregistrements - a_charger) *
+                       taille_enregistrement;
+
+  if ((a_charger > 0) && !fichier.seek(static_cast<uint32_t>(debut)))
+  {
+    fichier.close();
+    Serial.println("[DETECTION] Erreur de positionnement dans l'historique");
+    return;
+  }
+
+  if (taille_fichier != taille_complete && log_detail >= 1)
+    Serial.println("[DETECTION] Enregistrement incomplet final ignore");
+
+  size_t chargees = 0;
+  for (size_t i = 0; i < a_charger; ++i)
+  {
+    liste_detection_s detection = {};
+    if (fichier.read(reinterpret_cast<uint8_t *>(&detection),
+                     taille_enregistrement) != taille_enregistrement)
+    {
+      Serial.println("[DETECTION] Erreur de lecture de l'historique");
+      break;
+    }
+
+    liste_detection[a_charger - 1 - i] = detection;
+    ++chargees;
+  }
+  fichier.close();
+
+  if ((chargees > 0) && (chargees < a_charger))
+    memmove(liste_detection, liste_detection + a_charger - chargees,
+            chargees * sizeof(liste_detection_s));
+  index_detection = static_cast<uint8_t>(chargees);
+
+  if (log_detail >= 1)
+    Serial.printf("[DETECTION] %u detection(s) chargee(s)\n\r",
+                  static_cast<unsigned>(index_detection));
+}
+#endif
 
 constexpr uint8_t  PIR_NB_TS  = 32;     // taille max de l'historique
 static RTC_NOINIT_ATTR uint32_t pir_ts[PIR_NB_TS];  // horodatages (s, horloge RTC)
@@ -441,8 +737,236 @@ void appli_event_off(systeme_eve_t evt)
 
 }
 
+static const char *nom_capteur_surveillance(uint8_t adresse)
+{
+  for (uint8_t i = 0; i < NB_NODES; ++i)
+  {
+    if ((Node[i].Add_node == adresse) && (Node[i].nom_capt[0] != '\0'))
+      return reinterpret_cast<const char *>(Node[i].nom_capt);
+  }
+  return "";
+}
+
+#ifdef SDCARD
+struct surveillance_statistiques_s
+{
+  uint32_t periode_a;
+  uint32_t periode_b;
+  uint32_t age_derniere_detection;
+  uint32_t histogramme[SURVEILLANCE_HISTOGRAM_BINS];
+};
+
+static bool periode_surveillance_valide(int valeur, bool periodeA)
+{
+  if (periodeA)
+  {
+    return (valeur == 3) || (valeur == 6) || (valeur == 12) ||
+           (valeur == 24) || (valeur == 48) || (valeur == 96);
+  }
+  return (valeur == 15) || (valeur == 30) || (valeur == 60) ||
+         (valeur == 120) || (valeur == 240);
+}
+
+static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
+{
+  if (!surveillance_carte_chargee)
+  {
+    request->send(503, "application/json",
+                  "{\"error\":\"Carte /carte_capteurs absente ou invalide\"}");
+    return;
+  }
+
+  const int periodeA = request->hasParam("a")
+                           ? request->getParam("a")->value().toInt()
+                           : 24;
+  const int periodeB = request->hasParam("b")
+                           ? request->getParam("b")->value().toInt()
+                           : 60;
+  if (!periode_surveillance_valide(periodeA, true) ||
+      !periode_surveillance_valide(periodeB, false))
+  {
+    request->send(400, "application/json",
+                  "{\"error\":\"Periode A ou B invalide\"}");
+    return;
+  }
+
+  const time_t maintenant = time(nullptr);
+  if (maintenant <= 0)
+  {
+    request->send(503, "application/json",
+                  "{\"error\":\"Horloge systeme non initialisee\"}");
+    return;
+  }
+
+  surveillance_statistiques_s statistiques[NB_NODES] = {};
+  for (uint8_t i = 0; i < surveillance_nb_capteurs; ++i)
+    statistiques[i].age_derniere_detection = UINT32_MAX;
+
+  const char *chemin = "/detection/detections_pir";
+  if (SD_MMC.exists(chemin))
+  {
+    File fichier = SD_MMC.open(chemin, FILE_READ);
+    if (!fichier)
+    {
+      request->send(500, "application/json",
+                    "{\"error\":\"Lecture du journal de detections impossible\"}");
+      return;
+    }
+
+    const size_t tailleEnregistrement = sizeof(liste_detection_s);
+    const size_t tailleFichier = fichier.size();
+    const size_t tailleComplete =
+        tailleFichier - (tailleFichier % tailleEnregistrement);
+    bool erreurLecture = false;
+
+    for (size_t offset = 0; offset < tailleComplete;
+         offset += tailleEnregistrement)
+    {
+      liste_detection_s detection = {};
+      if (fichier.read(reinterpret_cast<uint8_t *>(&detection),
+                       tailleEnregistrement) != tailleEnregistrement)
+      {
+        erreurLecture = true;
+        break;
+      }
+
+      const uint64_t timestamp = detection.time32;
+      if ((timestamp > static_cast<uint64_t>(maintenant)) ||
+          ((static_cast<uint64_t>(maintenant) - timestamp) >=
+           static_cast<uint64_t>(96) * 60 * 60))
+        continue;
+
+      uint8_t indexCapteur = surveillance_nb_capteurs;
+      for (uint8_t i = 0; i < surveillance_nb_capteurs; ++i)
+      {
+        if (surveillance_capteurs[i].adresse == detection.source)
+        {
+          indexCapteur = i;
+          break;
+        }
+      }
+      if (indexCapteur >= surveillance_nb_capteurs)
+        continue;
+
+      const uint64_t age =
+          static_cast<uint64_t>(maintenant) - timestamp;
+      if (age < statistiques[indexCapteur].age_derniere_detection)
+        statistiques[indexCapteur].age_derniere_detection =
+            static_cast<uint32_t>(age);
+      const uint64_t secondesA = static_cast<uint64_t>(periodeA) * 60 * 60;
+      const uint64_t secondesB = static_cast<uint64_t>(periodeB) * 60;
+      const uint32_t nombreDetections = detection.nb_detect;
+      if (age < secondesA)
+      {
+        statistiques[indexCapteur].periode_a += nombreDetections;
+        const uint8_t intervalle =
+            static_cast<uint8_t>((age * SURVEILLANCE_HISTOGRAM_BINS) /
+                                 secondesA);
+        const uint8_t indexHistogramme =
+            SURVEILLANCE_HISTOGRAM_BINS - 1 - intervalle;
+        statistiques[indexCapteur].histogramme[indexHistogramme] +=
+            nombreDetections;
+      }
+      if (age < secondesB)
+        statistiques[indexCapteur].periode_b += nombreDetections;
+    }
+    fichier.close();
+    if (erreurLecture)
+    {
+      request->send(500, "application/json",
+                    "{\"error\":\"Erreur pendant la lecture du journal\"}");
+      return;
+    }
+  }
+
+  DynamicJsonDocument document(6144);
+  JsonObject racine = document.to<JsonObject>();
+  racine["width"] = surveillance_largeur;
+  racine["height"] = surveillance_hauteur;
+  racine["periodA"] = periodeA;
+  racine["periodB"] = periodeB;
+
+  JsonArray formes = racine.createNestedArray("shapes");
+  for (uint8_t i = 0; i < surveillance_nb_formes; ++i)
+  {
+    const surveillance_forme_s &forme = surveillance_formes[i];
+    JsonObject element = formes.createNestedObject();
+    if (forme.type == SURVEILLANCE_LINE)
+    {
+      element["type"] = "line";
+      element["x1"] = forme.x1;
+      element["y1"] = forme.y1;
+      element["x2"] = forme.x2;
+      element["y2"] = forme.y2;
+    }
+    else if (forme.type == SURVEILLANCE_CIRCLE)
+    {
+      element["type"] = "circle";
+      element["x"] = forme.x1;
+      element["y"] = forme.y1;
+      element["r"] = forme.rayon;
+    }
+    else
+    {
+      element["type"] = "rect";
+      element["x"] = forme.x1;
+      element["y"] = forme.y1;
+      element["w"] = forme.largeur;
+      element["h"] = forme.hauteur;
+    }
+  }
+
+  JsonArray capteurs = racine.createNestedArray("sensors");
+  for (uint8_t i = 0; i < surveillance_nb_capteurs; ++i)
+  {
+    const surveillance_capteur_s &capteur = surveillance_capteurs[i];
+    JsonObject element = capteurs.createNestedObject();
+    char adresse[2] = {static_cast<char>(capteur.adresse), '\0'};
+    element["address"] = adresse;
+    element["name"] = nom_capteur_surveillance(capteur.adresse);
+    element["x"] = capteur.x;
+    element["y"] = capteur.y;
+    element["countA"] = statistiques[i].periode_a;
+    element["countB"] = statistiques[i].periode_b;
+    if (statistiques[i].age_derniere_detection == UINT32_MAX)
+      element["lastDetectionAgeSeconds"] = nullptr;
+    else
+      element["lastDetectionAgeSeconds"] =
+          statistiques[i].age_derniere_detection;
+
+    JsonArray histogramme = element.createNestedArray("histogram");
+    for (uint8_t j = 0; j < SURVEILLANCE_HISTOGRAM_BINS; ++j)
+      histogramme.add(statistiques[i].histogramme[j]);
+  }
+
+  if (document.overflowed())
+  {
+    request->send(500, "application/json",
+                  "{\"error\":\"Reponse de surveillance trop volumineuse\"}");
+    return;
+  }
+
+  String reponse;
+  reponse.reserve(measureJson(document));
+  serializeJson(document, reponse);
+  request->send(200, "application/json", reponse);
+}
+#endif
+
 void setupRoutes_appli()
 {
+  server.on("/Surveillance", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(200, "text/html", surveillance_html);
+  });
+
+  server.on("/SurveillanceData", HTTP_GET, [](AsyncWebServerRequest *request) {
+#ifdef SDCARD
+    envoyer_donnees_surveillance(request);
+#else
+    request->send(503, "application/json",
+                  "{\"error\":\"Carte SD non disponible\"}");
+#endif
+  });
 }
 
 void init_rtc_variables_appli()  // initialisation si perte d'alim
@@ -1046,6 +1570,18 @@ uint8_t requete_Get_String_appli(uint8_t type, String var, char *valeur)
            mac_gw[0], mac_gw[1], mac_gw[2],
            mac_gw[3], mac_gw[4], mac_gw[5]);
   }
+  if (paramV >= 148 && paramV <= (148 + 'z' - '0'))
+  {
+    char adresse = (char)(paramV - 100);
+    char nvs_key[5];
+    snprintf(nvs_key, sizeof(nvs_key), "nc_%c", adresse);
+    String nom = preferences_nvs.getString(nvs_key, "");
+    if (nom.length() > 0)
+    {
+      nom.toCharArray(valeur, 50);
+      res = 0;
+    }
+  }
 
   return res;
 }
@@ -1066,7 +1602,8 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
       // Sauvegarde en NVS
       char nvs_key[5];
       snprintf(nvs_key, sizeof(nvs_key), "nc_%c", adresse);
-      preferences_nvs.putString(nvs_key, texte);
+      if (preferences_nvs.putString(nvs_key, texte) == 0)
+        return res;
 
       // Mise à jour en RAM dans Capt[]
       for (uint8_t i = 0; i < NB_NODES; i++)
@@ -1078,7 +1615,7 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
           break;
         }
       }
-      Serial.printf("nom capteur '%c' => \"%s\"\n", adresse, texte);
+      Serial.printf("nom capteur '%c' => \"%s\"\n\r", adresse, texte);
       res = 0;
     }
 
@@ -1496,6 +2033,28 @@ bool associer_fichier_detection_telegram(const char *chemin)
 }
 
 
+static void insertion_nom(char *message, uint8_t emetteur)
+{
+  for (uint8_t i = 0; i < NB_NODES; ++i)
+  {
+    if (Node[i].Add_node == emetteur)
+    {
+      size_t longueur_nom = 0;
+      while (longueur_nom < sizeof(Node[i].nom_capt) &&
+             Node[i].nom_capt[longueur_nom] != '\0')
+        ++longueur_nom;
+
+      if (longueur_nom > 0)
+      {
+        memcpy(message, Node[i].nom_capt, longueur_nom);
+        message[ longueur_nom] = '\0';
+      }
+      return;
+    }
+  }
+}
+
+
 void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
 {
   uint8_t emetteur = message_in[1] & 0x7F;
@@ -1507,16 +2066,42 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
     if ((longueur_m == 6) && (message_in[2] == 'T') &&    // T7x
       (message_in[3] == '7') )   // T7x
     {
-      uint8_t messag[] = "BxWDE3CcAAAA";
-      messag[7] = message_in[4];
-      messag[1] = 10;
-			envoie_mess_bin(messag);
+      const time_t timestamp = time(nullptr);
+      if (timestamp <= 0 ||  static_cast<uint64_t>(timestamp) > UINT32_MAX)
+          Serial.println("[T7] Heure systeme invalide");
+      else
+      {
+        uint8_t messag[] = "BxWDE3D0AAAA";
+        messag[5] = message_in[4]-'0';
+        messag[1] = 10;
+        const uint32_t time32 = static_cast<uint32_t>(timestamp);
+        memcpy(&messag[8], &time32, sizeof(time32));
+        envoie_mess_bin(messag);
+      }
     }
 
-    if ((longueur_m == 6) && (message_in[2] == 'T') &&     // T8x
+    if ((longueur_m == 8) && (message_in[2] == 'T') &&     // T8SoNbCo  02T8D10
       (message_in[3] == '8') )   
     {
-			envoie_mess_ASC(0, "xAAA%c", message_in[4]);
+      const time_t timestamp = time(nullptr);
+      const uint32_t time32 = static_cast<uint32_t>(timestamp);
+
+      // ajout au tableau des détections, fifo
+      const uint8_t lastIndex =
+          index_detection < NB_DETECT_PIR ? index_detection : NB_DETECT_PIR - 1;
+      for (uint8_t i = lastIndex; i > 0; --i)
+        liste_detection[i] = liste_detection[i - 1];
+
+      liste_detection[0].time32 = time32;
+      liste_detection[0].source = message_in[4];
+      liste_detection[0].nb_detect = message_in[5]-'0';
+      liste_detection[0].code_fic = message_in[6];
+      if (index_detection < NB_DETECT_PIR)
+        ++index_detection;
+      else
+        index_detection = NB_DETECT_PIR;
+
+			reponse_mess_ASC(message_in, "OK");
     }
     if ((longueur_m == 6) && (message_in[2] == 'T') &&     // T9x
       (message_in[3] == '9') )   
@@ -1529,7 +2114,107 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
 
     // --------- WWWWWWWWWWWWWWWWw  ----------------  Webcam
 
-    if ((longueur_m == 12) && (message_in[2] == 'W') &&
+    if ((longueur_m == 7) && (message_in[2] == 'W') &&      // WLCA: recharge carte_capteurs
+        (message_in[3] == 'L') && (message_in[4] == 'C') &&
+        (message_in[5] == 'A'))
+    {
+      reponse_mess_ASC(message_in,
+                       charger_carte_capteurs() ? "OK" : "ER");
+    }
+
+    if ((longueur_m >= 7) && (message_in[2] == 'W') &&
+        (message_in[3] == 'L') && (message_in[4] == 'D'))  // WLDx Liste des detections
+    {
+      buffer_dmp[0] = '\0';
+      uint8_t requested = 0;
+      if (!Extract_numerique(message_in + 5, requested) ||
+          (requested == 0) || (requested > 99))
+      {
+        snprintf(buffer_dmp, MAX_DUMP, "Erreur: nb attendu entre 1 et %i", NB_DETECT_PIR);
+      }
+      else
+      {
+        const uint8_t available =
+            index_detection < NB_DETECT_PIR ? index_detection : NB_DETECT_PIR;
+        const uint8_t rows =
+            requested < available ? requested : available;
+
+        if (rows == 0)
+        {
+          snprintf(buffer_dmp, MAX_DUMP, "Aucune detection disponible");
+        }
+        else
+        {
+          static const char *const monthNames[] = {
+              "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+          size_t offset = 0;
+
+          for (uint8_t i = 0; i < rows; ++i)
+          {
+            char dateAscii[14];
+            bool validTimestamp =
+                time32_vers_date_ascii(liste_detection[i].time32,
+                                       dateAscii, sizeof(dateAscii));
+            uint8_t month = 0;
+            if (validTimestamp)
+            {
+              month = static_cast<uint8_t>(
+                  (dateAscii[2] - '0') * 10 + dateAscii[3] - '0');
+              validTimestamp = (month >= 1) && (month <= 12);
+            }
+
+            char dateTime[24];
+            if (validTimestamp)
+            {
+              snprintf(dateTime, sizeof(dateTime),
+                       "%.2s/%s %.2s:%.2s:%.2s",
+                       dateAscii + 4, monthNames[month - 1], dateAscii + 7,
+                       dateAscii + 9, dateAscii + 11);
+            }
+            else
+            {
+              snprintf(dateTime, sizeof(dateTime), "----");
+            }
+
+            const size_t remaining = MAX_DUMP - offset;
+            const int written = snprintf(
+                buffer_dmp + offset, remaining,
+                "%s %c-",
+                dateTime,
+                static_cast<char>(liste_detection[i].source));
+            if ((written < 0) || (static_cast<size_t>(written) >= remaining))
+            {
+              snprintf(buffer_dmp, MAX_DUMP,
+                       "Erreur: reponse detections trop longue");
+              break;
+            }
+
+            const uint8_t emetteur_detection = liste_detection[i].source;
+            insertion_nom(buffer_dmp + offset + static_cast<size_t>(written),
+                          emetteur_detection);
+            const size_t longueur_ligne = strlen(buffer_dmp + offset);
+            const size_t remaining_fin = MAX_DUMP - offset - longueur_ligne;
+            const int written_fin = snprintf(
+                buffer_dmp + offset + longueur_ligne, remaining_fin,
+                " Nb:%u Img:%c%s",
+                static_cast<unsigned>(liste_detection[i].nb_detect),
+                static_cast<char>(liste_detection[i].code_fic),
+                (i + 1 < rows) ? "\n" : "");
+            if ((written_fin < 0) ||
+                (static_cast<size_t>(written_fin) >= remaining_fin))
+            {
+              snprintf(buffer_dmp, MAX_DUMP,
+                       "Erreur: reponse detections trop longue");
+              break;
+            }
+            offset += longueur_ligne + static_cast<size_t>(written_fin);
+          }
+        }
+      }
+    }
+
+    if ((longueur_m == 13) && (message_in[2] == 'W') &&
       (message_in[3] == 'D') && (message_in[4] == 'E'))   // WDEPMCxxxx 
       //  P:nb de détection  M:code_max_fichier(0:pas de fichier)  C:code(0:pas de fichier)
     {
@@ -1538,7 +2223,7 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
       uint8_t code_envoye = message_in[7];
       uint32_t time32;
       memcpy(&time32, &message_in[8], sizeof(time32));
-      Serial.printf("detection Nb Pir:%i Code:%c Envoi:%c Time:%08X\n\r", 
+      if (log_detail>=2) Serial.printf("detection Nb Pir:%i Code:%c Envoi:%c Time:%08X\n\r", 
         nb_detect, code_fic, code_envoye, time32);
 
       // ajout au tableau des détections, fifo
@@ -1576,26 +2261,28 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
       #endif
 
       // envoi message Telegram
-      if (code_envoye=='0')  //  pas de fichier image, on envoie le message immédiatement
-      {
+      //if (code_envoye=='0')  //  pas de fichier image, on envoie le message immédiatement
+      //{
         uint8_t flag_envoi = limite_nb_msg_telegram(emetteur);
         if (!flag_envoi)
         {
           char message[96];
-          snprintf(message, sizeof(message), "Detection Catalane : Cam:%c Nb detect:%i Video:%c%c", 
-                emetteur, nb_detect, code_fic, code_envoye);
+          snprintf(message, sizeof(message), "Detection Catalane : %c-", emetteur);
+          insertion_nom(message + 23, emetteur);
+          size_t lg_message = strlen(message);
+          snprintf(message + lg_message, sizeof(message) - lg_message, " Nb detect:%i Video:%c%c",
+                   nb_detect, code_fic, code_envoye);
           sendMsgToTelegram( message);
-          if (log_detail>=3) Serial.printf("Detection Catalane : Cam:%c Nb detect:%i Video:%c%c", 
-                emetteur, nb_detect, code_fic, code_envoye);
+          if (log_detail>=3) Serial.printf("%s", message);
         }
         else if (log_detail>=3) Serial.printf("limite atteinte");
-      }
+      /*}
       else
       {  // on attend de recevoir le fichier image pour envoyer le message
         Serial.println("Attente reception fichier");
         ajouter_attente_image_telegram(emetteur, nb_detect, code_fic,
                                       code_envoye, time32);
-      }
+      }*/
     }
   #endif
 }
@@ -1879,22 +2566,6 @@ void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
     return;
   }
 
-  #ifndef END_NODE
-    const bool localAck =
-        ((msg.destinataire & 0x7F) == My_Address) && (msg.code == 'K');
-    if (!localAck)
-    {
-      uint8_t node = 0;
-      if (conversion_node(msg.emetteur, &node) != 1)
-        Node[node].dernier_timestamp_reçu = Tick_6s;
-      else
-      {
-        Serial.printf("[ESP-NOW] Impossible d'enregistrer le node %c\n\r",
-                      msg.emetteur);
-      }
-    }
-  #endif
-
   if (log_detail>=1)
   {
     Serial.printf("   Donnees recues: ");
@@ -2035,6 +2706,10 @@ void envoi_temp_hygro()
 // puis numérotées avec ordre=100, 101, ...
 void init_capt_from_sd()
 {
+#ifdef SDCARD
+  charger_carte_capteurs();
+#endif
+
   // init tableau
    for (uint8_t i = 0; i < NB_NODES; i++) {
     Node[i].actif  = 1;  // inactif

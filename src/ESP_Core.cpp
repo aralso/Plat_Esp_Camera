@@ -66,7 +66,7 @@ W:Webcam : WEZa : arret transfert de fichier
 
 
 #define DELAI_PING  180  // en secondes, pour le websocket
-
+#define TIMEOUT_HTTP 10000 // en millisecondes, pour les requetes web par message
 
 #define DEBUG_ETHERNET_WEBSERVER_PORT Serial
 
@@ -2766,7 +2766,12 @@ void setup()
     }
 
     #ifdef SDCARD
-      if (!sd_init()) sdcard_ok=1;  // 50ms
+      if (!sd_init())
+      {
+        sdcard_ok = 1;
+        init_capt_from_sd();
+        lecture_liste_detection();
+      }  // 50ms
     #endif
 
     if (log_detail>=2) Serial.printf("milli J1: %lu\n\r", millis());
@@ -3796,6 +3801,7 @@ static bool extractNumeriquePrefix(const uint8_t* message, uint32_t maxValue,
   return true;
 }
 
+// extraction à partir d'une valeur décimale en ASCII
 bool Extract_numerique(const uint8_t* message, uint8_t& value)
 {
   uint32_t parsedValue = 0;
@@ -5029,20 +5035,32 @@ static void httpProtocolRequestTask(void *parameter)
   HttpProtocolRequest *context =
       static_cast<HttpProtocolRequest *>(parameter);
 
+  const bool detectionListRequest =
+      (context->message.longueur >= 5) &&
+      (context->message.msg[2] == 'W') &&
+      (context->message.msg[3] == 'L') &&
+      (context->message.msg[4] == 'D');
+
   traitement_rx(context->message);
 
   HttpProtocolReply reply = {};
-  const bool replyReceived =
-      (httpProtocolReplyQueue != nullptr) &&
-      (xQueueReceive(httpProtocolReplyQueue, &reply,
-                     pdMS_TO_TICKS(30000)) == pdTRUE);
-  if (!replyReceived)
+  bool replyReceived = false;
+  if (!detectionListRequest)
+  {
+    replyReceived =
+        (httpProtocolReplyQueue != nullptr) &&
+        (xQueueReceive(httpProtocolReplyQueue, &reply,
+                       pdMS_TO_TICKS(TIMEOUT_HTTP)) == pdTRUE);
+  }
+  if (!detectionListRequest && !replyReceived)
     Serial.println("[HTTP ROUTE] Aucune reponse protocolaire recue avant expiration");
 
   std::shared_ptr<AsyncWebServerRequest> request = context->request.lock();
   if (request != nullptr)
   {
-    if (replyReceived)
+    if (detectionListRequest)
+      request->send(200, "text/plain", String(buffer_dmp));
+    else if (replyReceived)
       request->send(200, "text/plain", String(reply.data));
     else
       request->send(504, "text/plain", "Protocol response timeout");
@@ -5259,7 +5277,7 @@ uint8_t envoie_mess_ASC(uint8_t param, const char *format, ...)
   return result;
 }
 
-static uint8_t reponse_mess_ASC(const uint8_t* message_in,	const char* format, ...)
+uint8_t reponse_mess_ASC(const uint8_t* message_in,	const char* format, ...)
 {
   //if ((request->longueur < 2))
   //  return 1;
@@ -5711,6 +5729,33 @@ void traitement_rx(St_Message_t& mess)
   const uint8_t destination = message_in[0] & 0x7F;
   const uint8_t local = isLocalProtocolDestination(destination);  // 0:indéfini 1:local
   const uint8_t route = findUartRoute(destination); // 0:indéfini 1,2:uart 3:http 4:esp_now
+
+#ifndef END_NODE
+  const uint8_t emetteur = message_in[1] & 0x7F;
+  const bool recuEspNow = mess.interface == ESPNOW_ROUTE;
+  const bool ackLocal =
+      recuEspNow && (destination == My_Address) && (message_in[3] == 'K');
+  const bool emetteurExclu =
+      (emetteur == protocolLocalAddress()) ||
+      (emetteur == (My_Address & 0x7F)) ||
+      (emetteur == UART_ADDRESS_ESP) ||
+      ((emetteur >= '+') && (emetteur <= '5'));
+  const bool receptionExterne =
+      recuEspNow ||
+      ((mess.interface != HTTP_ROUTE) && (localDispatchDepth == 0));
+
+  if (receptionExterne && !ackLocal && !emetteurExclu)
+  {
+    uint8_t node = 0;
+    if (conversion_node(emetteur, &node) != 1)
+    {
+      Node[node].nb_mess_recu++;
+    }
+    else
+      Serial.printf("[PROTO RX] Impossible d'enregistrer le node %c\n\r",
+                    emetteur);
+  }
+#endif
 
 
   if (log_detail >= 3)

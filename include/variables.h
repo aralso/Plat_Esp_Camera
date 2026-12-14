@@ -6,7 +6,7 @@
 
 //----------    CONFIGURATION  ---------------------------
 
-#define END_NODE // Si non defini : il s'agit de la gateway
+//#define END_NODE // Si non defini : il s'agit de la gateway
 
 //-------------------------------------------------------
 
@@ -100,7 +100,7 @@
      #define NB_NODES 1
 #else
    #define ADDRESS 'B'  // Gateway ESP32   // mettre a jour aussi l'eeprom : 01VEF22:Adresse
-   #define NB_NODES 5  // 5 capteurs (camera, temp,..)
+   #define NB_NODES 10  // 10 capteurs (camera, temp,..)
    #define ENVOI_LORA
    #define TELEGRAM
 #endif
@@ -399,8 +399,13 @@ bool sendMsgToTelegram(const char *message);
 void entretien_limite_nb_msg_telegram();
 bool time32_vers_date_ascii(uint32_t time32, char *dateAscii, size_t taille);
 bool date_ascii_vers_time32(const char *dateAscii, uint32_t *time32);
+#ifdef SDCARD
+void init_capt_from_sd(void);
+void lecture_liste_detection(void);
+#endif
 // True si l'image camera est geree ici; ne pas lancer l'envoi Telegram generique.
 bool associer_fichier_detection_telegram(const char *chemin);
+uint8_t reponse_mess_ASC(const uint8_t* message_in,	const char* format, ...);
 
 uint8_t  setup_camera();
 void server_routes_camera();

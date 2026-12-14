@@ -126,6 +126,14 @@ const char sd_explorer_html[] PROGMEM = R"rawliteral(
                             </td>
                         `;
                         tbody.appendChild(row);
+                        if (!item.isDir) {
+                            const editIcon = document.createElement('div');
+                            editIcon.className = 'sd-icon action-icon';
+                            editIcon.title = 'Éditer le fichier texte';
+                            editIcon.textContent = '📝';
+                            editIcon.addEventListener('click', () => editTextFile(item.name));
+                            row.lastElementChild.appendChild(editIcon);
+                        }
                     });
                 })
                 .catch(error => console.error('Error loading directory:', error));
@@ -150,6 +158,11 @@ const char sd_explorer_html[] PROGMEM = R"rawliteral(
         function downloadFile(name) {
             const fullPath = joinPath(currentPath, name);
             window.open(`/getSD?action=3&path=${encodeURIComponent(fullPath)}&fs=SD_MMC`);
+        }
+
+        function editTextFile(name) {
+            const fullPath = joinPath(currentPath, name);
+            window.location.href = `/editText?path=${encodeURIComponent(fullPath)}`;
         }
 
         function deleteItem(name, isDir) {
@@ -342,6 +355,96 @@ const char sd_explorer_html[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
+const char sd_text_editor_html[] PROGMEM = R"sdedit(
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Éditeur texte SD</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #181818; color: #eee;
+           margin: auto; padding: 16px; max-width: 900px; }
+    a, button { color: #8fc7ff; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 65vh; margin: 12px 0;
+               padding: 12px; background: #101820; color: #eee;
+               border: 1px solid #59636e; font: 14px/1.5 monospace; }
+    button { padding: 8px 14px; margin-right: 8px; background: #363636;
+             border: 1px solid #777; cursor: pointer; }
+    button:focus, textarea:focus { outline: 2px solid #8fc7ff; outline-offset: 2px; }
+    #status { min-height: 1.5em; }
+  </style>
+</head>
+<body>
+  <p><a id="cancel" href="/sd">Annuler et revenir à l'explorateur SD</a></p>
+  <h1 id="file-name">Éditeur texte SD</h1>
+  <p>Fichiers texte uniquement, 8192 octets maximum.</p>
+  <label for="content">Contenu</label>
+  <textarea id="content" spellcheck="false" aria-describedby="status" disabled></textarea>
+  <button id="save" type="button" disabled>Enregistrer</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <script>
+    const path = new URLSearchParams(location.search).get('path');
+    const editor = document.getElementById('content');
+    const status = document.getElementById('status');
+    const saveButton = document.getElementById('save');
+
+    async function loadFile() {
+      if (!path) {
+        status.textContent = 'Chemin de fichier manquant.';
+        return;
+      }
+      document.getElementById('file-name').textContent = path;
+      const lastSlash = path.lastIndexOf('/');
+      const parentPath = lastSlash <= 0 ? '/' : path.slice(0, lastSlash);
+      document.getElementById('cancel').href =
+        `/sd?path=${encodeURIComponent(parentPath)}`;
+      status.textContent = 'Lecture du fichier…';
+      try {
+        const response = await fetch(
+          `/readTextFile?path=${encodeURIComponent(path)}`, { cache: 'no-store' }
+        );
+        const text = await response.text();
+        if (!response.ok) {
+          status.textContent = `${text || 'Lecture impossible'} (${response.status})`;
+          return;
+        }
+        editor.value = text;
+        editor.disabled = false;
+        saveButton.disabled = false;
+        status.textContent = 'Fichier chargé.';
+      } catch (error) {
+        status.textContent = `Erreur de lecture : ${error.message}`;
+      }
+    }
+
+    async function saveFile() {
+      if (!path) return;
+      status.textContent = 'Enregistrement…';
+      const form = new URLSearchParams();
+      form.set('path', path);
+      form.set('content', editor.value);
+      try {
+        const response = await fetch('/writeTextFile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: form
+        });
+        const message = await response.text();
+        status.textContent = response.ok
+          ? message
+          : `${message || 'Enregistrement impossible'} (${response.status})`;
+      } catch (error) {
+        status.textContent = `Erreur d'enregistrement : ${error.message}`;
+      }
+    }
+
+    saveButton.addEventListener('click', saveFile);
+    loadFile();
+  </script>
+</body>
+</html>
+)sdedit";
 
   //#include "io_extension.h"
 
@@ -724,6 +827,166 @@ uint8_t testFileIO(fs::FS &fs, const char *path) {
   return 0;
 }
 
+static constexpr size_t SD_TEXT_EDITOR_MAX_SIZE = 8192;
+
+static bool chemin_sd_texte_valide(const String &chemin)
+{
+  return chemin.length() > 1 && chemin.length() <= 240 &&
+         chemin[0] == '/' && chemin.indexOf("..") < 0 &&
+         chemin.indexOf('\\') < 0;
+}
+
+static bool contenu_sd_texte_valide(const String &contenu)
+{
+  for (size_t i = 0; i < contenu.length(); ++i)
+  {
+    const uint8_t caractere = static_cast<uint8_t>(contenu[i]);
+    if ((caractere < 0x20) && (caractere != '\n') &&
+        (caractere != '\r') && (caractere != '\t'))
+      return false;
+  }
+  return true;
+}
+
+static bool recuperer_sauvegarde_sd(const String &chemin)
+{
+  const String sauvegarde = chemin + ".edit.bak";
+  if (!SD_MMC.exists(sauvegarde))
+    return true;
+  if (SD_MMC.exists(chemin))
+    return SD_MMC.remove(sauvegarde);
+  return SD_MMC.rename(sauvegarde, chemin);
+}
+
+static bool lire_fichier_sd_texte(const String &chemin, String &contenu,
+                                  uint16_t &code_http)
+{
+  if (!chemin_sd_texte_valide(chemin))
+  {
+    code_http = 400;
+    return false;
+  }
+  if (!recuperer_sauvegarde_sd(chemin))
+  {
+    code_http = 500;
+    return false;
+  }
+
+  File fichier = SD_MMC.open(chemin, FILE_READ);
+  if (!fichier)
+  {
+    code_http = SD_MMC.exists(chemin) ? 500 : 404;
+    return false;
+  }
+  if (fichier.isDirectory())
+  {
+    fichier.close();
+    code_http = 400;
+    return false;
+  }
+
+  const size_t taille = fichier.size();
+  if (taille > SD_TEXT_EDITOR_MAX_SIZE)
+  {
+    fichier.close();
+    code_http = 413;
+    return false;
+  }
+
+  String nouveau_contenu;
+  nouveau_contenu.reserve(taille);
+  for (size_t i = 0; i < taille; ++i)
+  {
+    const int valeur = fichier.read();
+    if (valeur < 0)
+    {
+      fichier.close();
+      code_http = 500;
+      return false;
+    }
+    nouveau_contenu += static_cast<char>(valeur);
+  }
+  fichier.close();
+  if (!contenu_sd_texte_valide(nouveau_contenu))
+  {
+    code_http = 415;
+    return false;
+  }
+
+  contenu = nouveau_contenu;
+  code_http = 200;
+  return true;
+}
+
+static bool ecrire_fichier_sd_texte(const String &chemin, const String &contenu,
+                                    uint16_t &code_http)
+{
+  if (!chemin_sd_texte_valide(chemin))
+  {
+    code_http = 400;
+    return false;
+  }
+  if (contenu.length() > SD_TEXT_EDITOR_MAX_SIZE)
+  {
+    code_http = 413;
+    return false;
+  }
+  if (!contenu_sd_texte_valide(contenu))
+  {
+    code_http = 415;
+    return false;
+  }
+
+  String contenu_actuel;
+  if (!lire_fichier_sd_texte(chemin, contenu_actuel, code_http))
+    return false;
+
+  const String temporaire = chemin + ".edit.tmp";
+  const String sauvegarde = chemin + ".edit.bak";
+  if (SD_MMC.exists(temporaire) && !SD_MMC.remove(temporaire))
+  {
+    code_http = 500;
+    return false;
+  }
+
+  File fichier = SD_MMC.open(temporaire, FILE_WRITE);
+  if (!fichier)
+  {
+    code_http = 500;
+    return false;
+  }
+  const size_t ecrits = fichier.write(
+      reinterpret_cast<const uint8_t *>(contenu.c_str()), contenu.length());
+  fichier.flush();
+  fichier.close();
+  if (ecrits != contenu.length())
+  {
+    SD_MMC.remove(temporaire);
+    code_http = 500;
+    return false;
+  }
+
+  if (!SD_MMC.rename(chemin, sauvegarde))
+  {
+    SD_MMC.remove(temporaire);
+    code_http = 500;
+    return false;
+  }
+  if (!SD_MMC.rename(temporaire, chemin))
+  {
+    if (!SD_MMC.rename(sauvegarde, chemin))
+      Serial.println("[SD] Impossible de restaurer le fichier apres echec d'edition");
+    SD_MMC.remove(temporaire);
+    code_http = 500;
+    return false;
+  }
+
+  if (SD_MMC.exists(sauvegarde) && !SD_MMC.remove(sauvegarde))
+    Serial.println("[SD] Ancien fichier conserve avec le suffixe .edit.bak");
+  code_http = 200;
+  return true;
+}
+
 void server_routes_SDCARD()
 {
   struct Item {
@@ -735,6 +998,68 @@ void server_routes_SDCARD()
 
   server.on("/sd", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/html", sd_explorer_html);
+  });
+
+  server.on("/editText", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!request->hasParam("path") ||
+        !chemin_sd_texte_valide(request->getParam("path")->value()))
+    {
+      request->send(400, "text/plain", "Chemin de fichier invalide");
+      return;
+    }
+    request->send(200, "text/html", sd_text_editor_html);
+  });
+
+  server.on("/readTextFile", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!request->hasParam("path"))
+    {
+      request->send(400, "text/plain", "Chemin de fichier manquant");
+      return;
+    }
+
+    String contenu;
+    uint16_t code_http;
+    if (!lire_fichier_sd_texte(request->getParam("path")->value(),
+                               contenu, code_http))
+    {
+      const char *message = code_http == 404 ? "Fichier introuvable" :
+                            code_http == 413 ? "Fichier trop volumineux (8192 octets maximum)" :
+                            code_http == 415 ? "Le fichier n'est pas un fichier texte" :
+                            code_http == 400 ? "Chemin de fichier invalide" :
+                                               "Erreur de lecture sur la carte SD";
+      request->send(code_http, "text/plain", message);
+      return;
+    }
+    request->send(200, "text/plain; charset=utf-8", contenu);
+  });
+
+  server.on("/writeTextFile", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (request->contentLength() > 32768U)
+    {
+      request->send(413, "text/plain", "Requete trop volumineuse");
+      return;
+    }
+    if (!request->hasParam("path", true) ||
+        !request->hasParam("content", true))
+    {
+      request->send(400, "text/plain", "Chemin ou contenu manquant");
+      return;
+    }
+
+    const String chemin = request->getParam("path", true)->value();
+    const String contenu = request->getParam("content", true)->value();
+    uint16_t code_http;
+    if (!ecrire_fichier_sd_texte(chemin, contenu, code_http))
+    {
+      const char *message = code_http == 413 ? "Fichier trop volumineux (8192 octets maximum)" :
+                            code_http == 415 ? "Le contenu n'est pas du texte" :
+                            code_http == 400 ? "Chemin de fichier invalide" :
+                            code_http == 404 ? "Fichier introuvable" :
+                                               "Erreur d'ecriture sur la carte SD";
+      request->send(code_http, "text/plain", message);
+      return;
+    }
+    request->send(200, "text/plain", "Fichier enregistré.");
   });
 
   server.on("/getSD", HTTP_GET, [](AsyncWebServerRequest *request) {
