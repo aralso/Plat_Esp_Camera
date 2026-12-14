@@ -94,6 +94,8 @@ static bool eth_connected = false;
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <Preferences.h>  // pour nvs eeprom
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
 
 // #include <OneWire.h>   // ESP32
 // #include <DallasTemperature.h>  // ESP32
@@ -165,7 +167,7 @@ RTC_NOINIT_ATTR uint8_t action_stockage;
 RTC_NOINIT_ATTR uint8_t action_envoi;
 
 uint8_t sdcard_ok, camera_ok;
-RTC_NOINIT_ATTR S_Node Node[NB_NODES];
+S_Node Node[NB_NODES];
 
 uint8_t init_masquage=1;
 RTC_NOINIT_ATTR uint8_t vit_cpu;
@@ -174,6 +176,15 @@ uint8_t My_statut; // 0:inconnu 1:veille 2:balise 3:tj actif
 RTC_NOINIT_ATTR uint16_t val_test;  // valeur test, pour essais
 
 IPAddress ipServeur;
+
+constexpr uint16_t MSG_TELEGRAM_TICKS_10M = 10;
+constexpr uint16_t MSG_TELEGRAM_TICKS_1H = 55;
+constexpr uint16_t MSG_TELEGRAM_TICKS_24H = 1319;
+static uint16_t msg_telegram_ticks[NB_MSG_TELEGRAM];
+static uint8_t msg_telegram_emetteurs[NB_MSG_TELEGRAM];
+static uint8_t msg_telegram_tete;
+static uint8_t msg_telegram_nb;
+static portMUX_TYPE msg_telegram_mux = portMUX_INITIALIZER_UNLOCKED;
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 void OnDataSent(const wifi_tx_info_t* info, esp_now_send_status_t status);
@@ -207,6 +218,7 @@ static void networkInitTask(void *parameter);
 static void initializeNetworkAndServices();
 static bool networkReadyForUpload();
 static void sntpTimeSyncCallback(struct timeval *tv);
+void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m);
 
 // variable globale de 4000c en RAM pour dump log et autres requetes
 char buffer_dmp[MAX_DUMP];  // max 250 logs, 16 octets chacun
@@ -956,8 +968,10 @@ static void queueUartFrame(const uint8_t *data, uint16_t length)
 
   St_Message_t mess = {};
   memcpy(mess.msg, data, length);
+  for (uint8_t i=0;i<length;i++)
+    Serial.printf("%c%02X ", mess.msg[i], mess.msg[i]);
   //mess.msg[length] = '\0';
-  mess.longueur = length + 1;
+  mess.longueur = length;// + 1;
   //mess.interface = UART_ROUTE_DEBUG;
 
   if (xQueueSend(QueueUart, &mess, 0) != pdPASS)
@@ -1013,25 +1027,28 @@ void uartTask(void * parameter) {
       }
     }
 
-    while (Serial.available()) {
+    while (Serial.available())
+    {
       const uint8_t c = (uint8_t)Serial.read();
 
       if (uartLong == 0) {
         if ((c == '\r') || (c == '\n'))
           continue;
         binaryFrame = (c & 0x80) != 0;
+        if (binaryFrame) binaryExpected=5;
       }
 
+
       if (!binaryFrame && ((c == '\r') || (c == '\n'))) {
-        if (uartLong > 0)
-          queueUartFrame(uartInput, uartLong);
+        uartInput[uartLong++] = c;
+        queueUartFrame(uartInput, uartLong);
         uartLong = 0;
         binaryExpected = 0;
         continue;
       }
 
-      if (!binaryFrame && ((c < 32) || (c > 126)))
-        continue;
+      //if (!binaryFrame && ((c < 32) || (c > 126)))
+      //  continue;
 
       if (uartLong >= MSG_SIZE - 1) {
         Serial.println("[UART] Trame trop longue, trame abandonnee");
@@ -1067,7 +1084,8 @@ void uartTask(void * parameter) {
         }
       }
 
-      if (binaryFrame && (binaryExpected != 0) && (uartLong == binaryExpected)) {
+      if (binaryFrame && (binaryExpected != 0) && (uartLong == binaryExpected))
+      {
         queueUartFrame(uartInput, uartLong);
         uartLong = 0;
         binaryExpected = 0;
@@ -1089,7 +1107,7 @@ static void queueUart1Frame(const uint8_t *data, uint16_t length)
   St_Message_t mess = {};
   memcpy(mess.msg, data, length);
   //mess.msg[length] = '\0';
-  mess.longueur = length + 1;
+  mess.longueur = length;// + 1;
   //mess.interface = UART_ROUTE_STM32;
 
   if (xQueueSend(QueueUart1, &mess, 0) != pdPASS)
@@ -1188,8 +1206,8 @@ void uart1Task(void * parameter) {
       }
 
       if (!binaryFrame && ((c == '\r') || (c == '\n'))) {
-        if (uartLong > 0)
-          queueUart1Frame(uartInput, uartLong);
+        uartInput[uartLong++] = c;
+        queueUart1Frame(uartInput, uartLong);
         uartLong = 0;
         binaryExpected = 0;
         continue;
@@ -1336,7 +1354,7 @@ void taskHandler(void *parameter) {
                         const bool binaryFrame =
                             (messageLength > 0) &&
                             ((((uint8_t)uartMsg.msg[0] & 0x80) != 0));
-                        if (log_detail>=2) 
+                        if (log_detail>=5) 
                         {
                           Serial.printf("Message UART (%d octets) : ", uartMsg.longueur);
                           for (uint16_t i = 0; i < messageLength && i < MSG_SIZE; i++) {
@@ -1557,6 +1575,9 @@ void taskHandler(void *parameter) {
 
                 case EVENT_24H:
                 {
+                  #ifdef TELEGRAM
+                    entretien_limite_nb_msg_telegram();
+                  #endif
                   #ifdef WatchDog
                     esp_task_wdt_reset();
                   #endif
@@ -1739,8 +1760,14 @@ static IPAddress defaultIPAddressForKey(const char* key)
 }
 
 // verification que les paramètres sont compris dans la plage, sinon, valeur par défaut
+// ne met pas la valeur par défaut dans la VS
+uint8_t nvs_read(Param &p);
+
 uint8_t verif_read(Param &p)
 {
+  if (!p.rtc_vali)
+    return nvs_read(p);
+
   switch (p.type) {
     case U8: {
       uint8_t v = *(uint8_t*)p.var;
@@ -1799,8 +1826,8 @@ uint8_t verif_read(Param &p)
 
 uint8_t nvs_read(Param &p) {
 
-  // If the parameter is marked rtc_valid, skip NVS read (value lives in RTC/memory)
-  if (p.rtc_vali) {
+  // Keep RTC-retained values only when the RTC state is valid.
+  if (p.rtc_vali && rtc_valid) {
     if (p.key && p.key[0] != '\0') Serial.printf("parametre %s : rtc_valid -> skip NVS read\n\r", p.key);
     else Serial.printf("parametre (no-key) : rtc_valid -> skip NVS read\n\r");
     return 0; // nothing to read from NVS for RTC-backed parameters
@@ -1817,7 +1844,7 @@ uint8_t nvs_read(Param &p) {
           v = (uint8_t)p.def_u16;
           preferences_nvs.putUChar(p.key, v);
 
-          Serial.printf("****RAZ NVS parametre %s : defaut %u\n\r", p.key, v);
+          Serial.printf("**** RAZ NVS parametre %s : defaut %u\n\r", p.key, v);
           if (ptr) *ptr = v;
           return 1;
         }
@@ -1836,7 +1863,7 @@ uint8_t nvs_read(Param &p) {
           v = (uint16_t)p.def_u16;
           preferences_nvs.putUShort(p.key, v);
 
-          Serial.printf("****RAZ NVS parametre %s : defaut %u\n\r", p.key, v);
+          Serial.printf("**** RAZ NVS parametre %s : defaut %u\n\r", p.key, v);
           if (ptr) *ptr = v;
           return 1;
         }
@@ -1856,7 +1883,7 @@ uint8_t nvs_read(Param &p) {
 
         if (!hasValue) {
           preferences_nvs.putULong(p.key, (uint32_t)ip);
-          Serial.printf("****RAZ NVS parametre %s : defaut %s\n\r", p.key, ip.toString().c_str());
+          Serial.printf("**** RAZ NVS parametre %s : defaut %s\n\r", p.key, ip.toString().c_str());
           if (ipBytes) storeIPAddress(ipBytes, ip);
           return 1;
         }
@@ -1865,7 +1892,7 @@ uint8_t nvs_read(Param &p) {
         if (v < p.min16 || v > p.max16) {
           ip = defaultIPAddressForKey(p.key);
           preferences_nvs.putULong(p.key, (uint32_t)ip);
-          Serial.printf("****RAZ NVS parametre %s : defaut %s\n\r", p.key, ip.toString().c_str());
+          Serial.printf("**** RAZ NVS parametre %s : defaut %s\n\r", p.key, ip.toString().c_str());
         }
         if (ipBytes) storeIPAddress(ipBytes, ip);
         if (log_detail>=3) Serial.printf("parametre %s : valeur %s\n\r", p.key, ip.toString().c_str());
@@ -1892,7 +1919,7 @@ uint8_t nvs_read(Param &p) {
           ptr[maxLen] = '\0';
 
           if (p.order != 63 && p.order != 64)
-            Serial.printf("****RAZ NVS parametre %s : defaut %s\n\r", p.key, ptr);
+            Serial.printf("**** RAZ NVS parametre %s : defaut %s\n\r", p.key, ptr);
           return 1;
         }
 
@@ -5249,38 +5276,43 @@ static uint8_t reponse_mess_ASC(const uint8_t* message_in,	const char* format, .
   return result;
 }
 
+// la longueur est le nb d'octets apres la longueur : x2RO
+// 12OK :  31 02 4F 4B => B1 55 02 4F 4B (lg=2, en fait:5)
 uint8_t envoie_mess_bin_source(uint8_t *mess, uint8_t emitter)
 {
-  uint8_t mess_longueur = mess[1]+2;
+  if ((mess == NULL)) return 1;
 
-  if ((mess == NULL) || (mess_longueur < 4) || (mess_longueur > MSG_SIZE))
-    return 1;
+	uint8_t payload_length = mess[1];
+	const uint8_t has_crc = (mess[2] & 0x80) != 0;
+	uint16_t frame_length = (uint16_t)payload_length + 2 + has_crc;
+
+	if ((payload_length < 2) || (frame_length >= MSG_SIZE - 1)) {
+		return 2; // Erreur : dépassement de buffer
+	}
 
   const uint8_t destination = (uint8_t)mess[0] & 0x7F;
-  const uint8_t payloadLength = (uint8_t)mess[1];
   const uint8_t *payload = (const uint8_t *)&mess[2];
-  if ((payloadLength < 2) || (mess_longueur != (uint16_t)payloadLength + 2))
-    return 1;
 
-  const bool hasCrc = (payload[0] & 0x80) != 0;
-  const uint16_t frameLength = (uint16_t)payloadLength + 3 + (hasCrc ? 1 : 0);
-  if (frameLength > MSG_SIZE - 1)
-  {
-    Serial.println("[UART TX] Message binaire trop long");
-    return 2;
-  }
+	// decalage pour insérer l'emetteur
+	//memcpy(mess.data+1, buf, len); // decalage de 11TE
+	memmove(&mess[1], &mess[0], frame_length);
+	frame_length++; // pour emetteur  : 5
+  mess[0] = destination | 0x80;
+  mess[1] = emitter;
+  mess[2] = payload_length;
 
-  uint8_t frame[MSG_SIZE] = {};
+  /*uint8_t frame[MSG_SIZE] = {};
   frame[0] = destination | 0x80;
   frame[1] = emitter;
-  frame[2] = payloadLength;
-  memcpy(&frame[3], payload, payloadLength);
-  if (hasCrc)
+  frame[2] = ;
+  memcpy(&frame[3], payload, payloadLength);*/
+
+  if (has_crc)
   {
     uint8_t crc = 0;
-    for (uint8_t i = 0; i < payloadLength; ++i)
+    for (uint8_t i = 0; i < payload_length; ++i)
       crc += payload[i];
-    frame[3 + payloadLength] = crc;
+    mess[3 + payload_length] = crc;
   }
 
   if (isLocalProtocolDestination(destination))
@@ -5292,16 +5324,16 @@ uint8_t envoie_mess_bin_source(uint8_t *mess, uint8_t emitter)
     }
 
     St_Message_t localMessage = {};
-    memcpy(localMessage.msg, frame, frameLength);
-    localMessage.longueur = frameLength + 1;
+    memcpy(localMessage.msg, mess, frame_length);
+    localMessage.longueur = frame_length;
     traitement_rx(localMessage);
     return 0;
   }
 
-  return writeRoutedProtocolFrame(destination, frame, frameLength, false);
+  return writeRoutedProtocolFrame(destination, mess, frame_length, false);
 }
 
-// longueur : total , sans l'emetteur
+// la longueur est le nb d'octets apres le code message : x2ROK
 uint8_t envoie_mess_bin(uint8_t *mess)
 {
   return envoie_mess_bin_source(mess, protocolLocalAddress());
@@ -5497,7 +5529,7 @@ static bool decodeBinaryProtocolFrame(St_Message_t *message)
   }
 
   uint8_t *data = (uint8_t *)message->msg;
-  const uint16_t wireLength = message->longueur - 1;
+  const uint16_t wireLength = message->longueur;
   if ((data[0] & 0x80) == 0)
     return true;
 
@@ -5513,7 +5545,7 @@ static bool decodeBinaryProtocolFrame(St_Message_t *message)
       (uint16_t)payloadLength + 3 + (hasCrc ? 1 : 0);
   if ((payloadLength < 2) || (wireLength != expectedWireLength))
   {
-    Serial.printf("[] Longueur binaire incoherente\n\r");
+    Serial.printf("[] Longueur binaire incoherente %i %i\n\r", wireLength, expectedWireLength);
     return false;
   }
 
@@ -5533,7 +5565,7 @@ static bool decodeBinaryProtocolFrame(St_Message_t *message)
   memmove(&data[2], &data[3], payloadLength);
   const uint16_t decodedLength = (uint16_t)payloadLength + 2;
   data[decodedLength] = '\0';
-  message->longueur = decodedLength + 1;
+  //message->longueur = decodedLength ;
   return true;
 }
 
@@ -5663,7 +5695,7 @@ static bool traitementHeureDate(uint8_t *message_in, uint8_t messageLength) // m
 }
 
 //long mess ascii :  DEHLHcr => 6
-// long mess binaire : 7 -> DE3HLH => 6
+// long mess binaire : 6 -> DE3HLH => 
 void traitement_rx(St_Message_t& mess)
 {
   uint8_t *message_in = (uint8_t *)mess.msg;
@@ -5685,17 +5717,17 @@ void traitement_rx(St_Message_t& mess)
   {
     if (binaryFrame)
     {
-      Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur-1));
+      Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur));
       if (!local) Serial.printf("route=%i ", route);
 
       for (uint8_t i = 0; i < 4; ++i)  // affichage 3 premiers Ascii
-        { if (i!=2) Serial.write(message_in[i]); }
+        { if (i!=2) Serial.printf("%c", message_in[i]&0x7F); }
 
-      for (uint8_t i = 4; i < mess.longueur-1; ++i)
+      for (uint8_t i = 4; i < mess.longueur; ++i)
       {
-        Serial.print(' ');
+        Serial.printf(" ");
         if ((message_in[i] >= 0x20) && (message_in[i] <= 0x7E))
-          Serial.write(message_in[i]);
+          Serial.printf("%c", message_in[i]&0x7F);
         Serial.printf("%02X", message_in[i]);
       }
       Serial.println();
@@ -5724,7 +5756,7 @@ void traitement_rx(St_Message_t& mess)
   }
 
 
-  // Le decodage binaire pour traitement local : verif et décalage longueur
+  // Le decodage binaire pour traitement local : verif 
   if (binaryFrame && !decodeBinaryProtocolFrame(&mess))
     return;
 
@@ -6029,7 +6061,7 @@ void traitement_rx(St_Message_t& mess)
       //-------------- WWWWWWWWWWWWw -------------------------
 
       if ((longueur_m >= 5) && (message_in[2] == 'W') &&
-          (message_in[3] == 'L') && (message_in[4] == 'T'))
+          (message_in[3] == 'L') && (message_in[4] == 'T'))  // WLT : liste transferts de fichiers en cours
       {
         uint8_t commandLength = longueur_m;
         while (commandLength > 0 &&
@@ -6087,7 +6119,7 @@ void traitement_rx(St_Message_t& mess)
       }
 
       if ((longueur_m >= 5) && (message_in[2] == 'W') &&
-          (message_in[3] == 'E') && (message_in[4] == 'Z'))
+          (message_in[3] == 'E') && (message_in[4] == 'Z'))   // WEZ  Annulation transfert fichier
       {
         uint8_t commandLength = longueur_m;
         while (commandLength > 0 &&
@@ -6123,6 +6155,8 @@ void traitement_rx(St_Message_t& mess)
         localDispatchDepth--;
         return;
       }
+
+      traitement_rx_appli(message_in, longueur_m);
 
 
     }
@@ -8236,3 +8270,355 @@ void envoi_ack(St_Message_t &msg)
 
   }
 }
+
+
+
+#ifdef TELEGRAM
+
+
+static void purge_historique_telegram(uint16_t maintenant)
+{
+  while (msg_telegram_nb > 0)
+  {
+    uint16_t age =
+        static_cast<uint16_t>(maintenant - msg_telegram_ticks[msg_telegram_tete]);
+    if (age < MSG_TELEGRAM_TICKS_24H)
+      break;
+
+    if (++msg_telegram_tete >= NB_MSG_TELEGRAM)
+      msg_telegram_tete = 0;
+    --msg_telegram_nb;
+  }
+
+  if (msg_telegram_nb == 0)
+    msg_telegram_tete = 0;
+}
+
+// 0:autorisé  1:refusé
+uint8_t limite_nb_msg_telegram(uint8_t emetteur)
+{
+  const uint16_t maintenant = static_cast<uint16_t>(millis() >> 16);
+  portENTER_CRITICAL(&msg_telegram_mux);
+  purge_historique_telegram(maintenant);
+
+  const uint8_t limite24 =
+      Lim24h < NB_MSG_TELEGRAM ? Lim24h : NB_MSG_TELEGRAM;
+  const uint8_t max_emetteur_10m = Lim10m / 2;
+  const uint8_t max_emetteur_1h = Lim1h / 2;
+  const uint8_t max_emetteur_24h = limite24 / 2;
+  uint8_t total10m = 0, total1h = 0, total24h = 0;
+  uint8_t emetteur10m = 0, emetteur1h = 0, emetteur24h = 0;
+  uint8_t index = msg_telegram_tete;
+
+  for (uint8_t i = 0; i < msg_telegram_nb; ++i)
+  {
+    const uint16_t age =
+        static_cast<uint16_t>(maintenant - msg_telegram_ticks[index]);
+    const bool meme_emetteur = msg_telegram_emetteurs[index] == emetteur;
+
+    if (age < MSG_TELEGRAM_TICKS_24H)
+    {
+      ++total24h;
+      if (meme_emetteur) ++emetteur24h;
+    }
+    if (age < MSG_TELEGRAM_TICKS_1H)
+    {
+      ++total1h;
+      if (meme_emetteur) ++emetteur1h;
+    }
+    if (age < MSG_TELEGRAM_TICKS_10M)
+    {
+      ++total10m;
+      if (meme_emetteur) ++emetteur10m;
+    }
+
+    if (++index >= NB_MSG_TELEGRAM)
+      index = 0;
+  }
+
+  if (total10m >= Lim10m || emetteur10m >= max_emetteur_10m ||
+      total1h >= Lim1h || emetteur1h >= max_emetteur_1h ||
+      total24h >= limite24 || emetteur24h >= max_emetteur_24h)
+  {
+    portEXIT_CRITICAL(&msg_telegram_mux);
+    return 1;
+  }
+
+  uint8_t prochain = msg_telegram_tete + msg_telegram_nb;
+  if (prochain >= NB_MSG_TELEGRAM)
+    prochain -= NB_MSG_TELEGRAM;
+  msg_telegram_ticks[prochain] = maintenant;
+  msg_telegram_emetteurs[prochain] = emetteur;
+  ++msg_telegram_nb;
+  portEXIT_CRITICAL(&msg_telegram_mux);
+  return 0;
+}
+
+
+void entretien_limite_nb_msg_telegram()
+{
+  portENTER_CRITICAL(&msg_telegram_mux);
+  purge_historique_telegram(static_cast<uint16_t>(millis() >> 16));
+  portEXIT_CRITICAL(&msg_telegram_mux);
+}
+
+bool telegramWriteAll(esp_http_client_handle_t client,
+                             const char *data, size_t length)
+{
+  while (length > 0)
+  {
+    const int written = esp_http_client_write(
+        client, data, static_cast<int>(length));
+    if (written <= 0)
+      return false;
+    data += written;
+    length -= static_cast<size_t>(written);
+  }
+  return true;
+}
+
+bool validTelegramChatId(const char *value)
+{
+  if (value == nullptr || value[0] == '\0')
+    return false;
+
+  const char *digit = value;
+  if (*digit == '-')
+    ++digit;
+  if (*digit == '\0')
+    return false;
+  for (; *digit != '\0'; ++digit)
+    if (*digit < '0' || *digit > '9')
+      return false;
+  return true;
+}
+
+bool validTelegramTokenParts()
+{
+  if (tel_token1[0] == '\0' || tel_token2[0] == '\0')
+    return false;
+
+  for (const char *digit = tel_token1; *digit != '\0'; ++digit)
+    if (*digit < '0' || *digit > '9')
+      return false;
+  for (const char *character = tel_token2;
+       *character != '\0'; ++character)
+    if (!isalnum(static_cast<unsigned char>(*character)) &&
+        *character != '_' && *character != '-')
+      return false;
+  return true;
+}
+
+bool telegramBuildBotToken(char *botToken, size_t capacity)
+{
+  if (!validTelegramTokenParts() || !validTelegramChatId(chat_id))
+  {
+    Serial.println("[TELEGRAM] Configuration incomplete or invalid");
+    return false;
+  }
+
+  const int tokenLength = snprintf(botToken, capacity, "%s:%s",
+                                  tel_token1, tel_token2);
+  if (tokenLength <= 0 || static_cast<size_t>(tokenLength) >= capacity)
+  {
+    Serial.println("[TELEGRAM] Bot token length invalid");
+    return false;
+  }
+  return true;
+}
+
+
+String telegramBuildUrl(const char *botToken, const char *endpoint)
+{
+  String url = "https://api.telegram.org/bot";
+  url += botToken;
+  url += "/";
+  url += endpoint;
+  return url;
+}
+
+esp_http_client_handle_t telegramInitHttpClient(const char *url)
+{
+  esp_http_client_config_t config = {};
+  config.url = url;
+  config.timeout_ms = 30000;
+  config.crt_bundle_attach = esp_crt_bundle_attach;
+
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (client == nullptr)
+    Serial.println("[TELEGRAM] HTTP client initialization failed");
+  return client;
+}
+
+
+
+esp_err_t telegramOpenPostRequest(
+    esp_http_client_handle_t client, const char *contentType,
+    int contentLength, const char **failureStage)
+{
+  *failureStage = "setting POST method";
+  esp_err_t error = esp_http_client_set_method(client, HTTP_METHOD_POST);
+  if (error == ESP_OK)
+  {
+    *failureStage = "setting Content-Type";
+    error = esp_http_client_set_header(client, "Content-Type", contentType);
+  }
+  if (error == ESP_OK)
+  {
+    *failureStage = "opening HTTP request";
+    error = esp_http_client_open(client, contentLength);
+  }
+  return error;
+}
+
+bool telegramFetchStatus(esp_http_client_handle_t client, int *statusCode)
+{
+  if (esp_http_client_fetch_headers(client) < 0)
+    return false;
+  *statusCode = esp_http_client_get_status_code(client);
+  return true;
+}
+
+void telegramCleanupHttpClient(esp_http_client_handle_t client)
+{
+  esp_http_client_close(client);
+  esp_http_client_cleanup(client);
+}
+
+bool sendMsgToTelegram(const char *message)
+{
+  if (message == nullptr || message[0] == '\0')
+  {
+    Serial.println("[TELEGRAM] Invalid msg");
+    return false;
+  }
+
+  const size_t messageLength = strlen(message);
+  if (messageLength > 4096)
+  {
+    Serial.println("[TELEGRAM] msg trop long");
+    return false;
+  }
+
+  char botToken[48];
+  if (!telegramBuildBotToken(botToken, sizeof(botToken)))
+    return false;
+
+  String body;
+  if (!body.reserve(16 + strlen(chat_id) + 3 * messageLength))
+  {
+    Serial.println("[TELEGRAM] pb alloc");
+    return false;
+  }
+  body = "chat_id=";
+  body += chat_id;
+  body += "&text=";
+  const char hex[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < messageLength; ++i)
+  {
+    const unsigned char character =
+        static_cast<unsigned char>(message[i]);
+    const bool unreserved =
+        (character >= 'A' && character <= 'Z') ||
+        (character >= 'a' && character <= 'z') ||
+        (character >= '0' && character <= '9') ||
+        character == '-' || character == '_' ||
+        character == '.' || character == '~';
+    if (unreserved)
+    {
+      body += static_cast<char>(character);
+    }
+    else
+    {
+      body += '%';
+      body += hex[character >> 4];
+      body += hex[character & 0x0F];
+    }
+  }
+
+  if (body.length() > INT_MAX)
+  {
+    Serial.println("[TELEGRAM] request pb");
+    return false;
+  }
+
+  String url = telegramBuildUrl(botToken, "sendMessage");
+
+  if (log_detail>=3)
+  {
+    //Serial.printf("[TELEGRAM] Request URL: %s\n\r", url.c_str());
+    //Serial.printf("[TELEGRAM] Request method: POST\n\r");
+    //Serial.printf(
+    //    "[TELEGRAM] Request header: Content-Type: "
+    //    "application/x-www-form-urlencoded\n\r");
+    //Serial.printf("[TELEGRAM] Request header: Content-Length: %lu\n\r",
+    //              static_cast<unsigned long>(body.length()));
+    Serial.printf("[TELEGRAM] Request body: %s\n\r", body.c_str());
+  }
+
+  esp_http_client_handle_t client = telegramInitHttpClient(url.c_str());
+  if (client == nullptr)
+    return false;
+
+  const char *failureStage = nullptr;
+  const esp_err_t clientError = telegramOpenPostRequest(
+      client, "application/x-www-form-urlencoded",
+      static_cast<int>(body.length()), &failureStage);
+  bool requestOk = clientError == ESP_OK;
+
+  if (requestOk)
+  {
+    failureStage = "writing request body";
+    requestOk = telegramWriteAll(client, body.c_str(), body.length());
+  }
+
+  int statusCode = 0;
+  if (requestOk)
+  {
+    failureStage = "reading response headers";
+    requestOk = telegramFetchStatus(client, &statusCode);
+  }
+
+  char responseBody[257];
+  size_t responseLength = 0;
+  if (requestOk && statusCode != 200)
+  {
+    while (responseLength < sizeof(responseBody) - 1)
+    {
+      const int bytesRead = esp_http_client_read(
+          client, responseBody + responseLength,
+          sizeof(responseBody) - 1 - responseLength);
+      if (bytesRead <= 0)
+        break;
+      responseLength += static_cast<size_t>(bytesRead);
+    }
+    responseBody[responseLength] = '\0';
+  }
+
+  telegramCleanupHttpClient(client);
+
+  const bool sent = requestOk && statusCode == 200;
+  if (sent)
+  {
+    if (log_detail >= 3) Serial.println("[TELEGRAM] Message sent");
+  }
+  else if (!requestOk)
+  {
+    if (clientError != ESP_OK)
+      Serial.printf("[TELEGRAM] Error %d - %s \n\r",
+                    static_cast<int>(clientError), failureStage);
+    else
+      Serial.printf("[TELEGRAM] Fail %s\n\r", failureStage);
+  }
+  else
+  {
+    Serial.printf("[TELEGRAM] fail http %d)\n\r", statusCode);
+    if (responseLength > 0)
+      Serial.printf("[TELEGRAM] API response: %s\n\r", responseBody);
+    else
+      Serial.println("[TELEGRAM] API response body unavailable");
+  }
+  return sent;
+}
+
+#endif // TELEGRAM

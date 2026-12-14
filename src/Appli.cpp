@@ -18,6 +18,7 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "variables.h"
 #include <WiFi.h>
@@ -27,6 +28,8 @@ Flash: [========  ]  84.3% (used 1712295 bytes from 2031616 bytes)
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <DHT.h>
+
+#define NB_DETECT_PIR 30
 
 #ifdef SDCARD
   #include "SDMMC.h"
@@ -102,6 +105,17 @@ RTC_NOINIT_ATTR uint32_t valTick[NB_VAL_TAB];
 RTC_NOINIT_ATTR uint8_t compteur_graph;
 RTC_NOINIT_ATTR uint16_t compteur_24h;
 
+struct liste_detection_s
+{
+	uint32_t time32;
+	uint8_t source;
+	uint8_t nb_detect;
+	uint8_t code_fic;
+};
+
+uint8_t index_detection=0;
+liste_detection_s liste_detection[NB_DETECT_PIR];
+
 constexpr uint8_t  PIR_NB_TS  = 32;     // taille max de l'historique
 static RTC_NOINIT_ATTR uint32_t pir_ts[PIR_NB_TS];  // horodatages (s, horloge RTC)
 static RTC_NOINIT_ATTR uint8_t  pir_head;           // prochaine case d'écriture
@@ -120,6 +134,34 @@ RTC_NOINIT_ATTR uint16_t cpt_detection_PIR_fenetre=0;
 RTC_NOINIT_ATTR uint8_t pause_detection;
 RTC_NOINIT_ATTR unsigned long last_detection_time=0;
 
+RTC_NOINIT_ATTR uint8_t Lim10m, Lim1h, Lim24h;
+
+
+constexpr uint8_t NB_ATTENTES_IMAGE_TELEGRAM = 20;
+constexpr uint32_t TIMEOUT_IMAGE_TELEGRAM_MS = 180000;  // en ms. Timeout pour envoyer le msg de detection
+// si on ne reçoit pas le fichier image
+constexpr uint32_t CONTROLE_TRANSFERT_TELEGRAM_MS = 30000;
+constexpr size_t TAILLE_CHEMIN_IMAGE_TELEGRAM = 80;
+
+struct attente_image_telegram_s
+{
+  bool active;
+  bool fichier_recu;
+  uint8_t emetteur;
+  uint8_t nb_detect;
+  uint8_t code_fic;
+  uint8_t code_envoye;
+  bool timeout_actif;
+  uint32_t debut_timeout;
+  uint32_t dernier_controle;
+  char dateAscii[14];
+  char chemin[TAILLE_CHEMIN_IMAGE_TELEGRAM];
+};
+
+static attente_image_telegram_s attentes_image_telegram[NB_ATTENTES_IMAGE_TELEGRAM];
+static TaskHandle_t handle_tache_attente_image_telegram;
+static bool demarrage_tache_image_telegram;
+static portMUX_TYPE attente_image_telegram_mux = portMUX_INITIALIZER_UNLOCKED;
 
 uint8_t code_nb_images=0;
 uint8_t photo_video_en_cours=0;
@@ -141,7 +183,7 @@ uint8_t enreg_valeur();
 
 // fonctions externes
 uint8_t nbIm_to_code (uint8_t nb_images);
-
+uint8_t limite_nb_msg_telegram(uint8_t emetteur);
 
 
 #ifdef Temp_int_DS18B20
@@ -1015,6 +1057,31 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
   uint8_t res=1;
   IPAddress ip;
 
+    // Noms des capteurs : param 148 = adresse '0' (ASCII 48), 149 = '1', etc.
+    // adresse = (char)(param - 100)
+    if (param >= 148 && param <= (148 + 'z' - '0'))
+    {
+      char adresse = (char)(param - 100);
+
+      // Sauvegarde en NVS
+      char nvs_key[5];
+      snprintf(nvs_key, sizeof(nvs_key), "nc_%c", adresse);
+      preferences_nvs.putString(nvs_key, texte);
+
+      // Mise à jour en RAM dans Capt[]
+      for (uint8_t i = 0; i < NB_NODES; i++)
+      {
+        if (Node[i].Add_node == (uint8_t)adresse)
+        {
+          strncpy((char*)Node[i].nom_capt, texte, sizeof(Node[i].nom_capt) - 1);
+          Node[i].nom_capt[sizeof(Node[i].nom_capt) - 1] = '\0';
+          break;
+        }
+      }
+      Serial.printf("nom capteur '%c' => \"%s\"\n", adresse, texte);
+      res = 0;
+    }
+
     if (param == 61)  // registre 61 : adresse Mac GW
     {
       if (!parseMacString(texte, mac_gw))
@@ -1030,6 +1097,510 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
 
   return res;
 }
+
+
+
+bool time32_vers_date_ascii(uint32_t time32, char *dateAscii, size_t taille)
+{
+  if (dateAscii == nullptr || taille < 14)
+    return false;
+
+  const time_t timestamp = static_cast<time_t>(time32);
+  struct tm dateLocale;
+  if (localtime_r(&timestamp, &dateLocale) == nullptr)
+    return false;
+
+  const int ecrits = snprintf(
+      dateAscii, taille, "%02d%02d%02d-%02d%02d%02d",
+      (dateLocale.tm_year + 1900) % 100, dateLocale.tm_mon + 1,
+      dateLocale.tm_mday, dateLocale.tm_hour, dateLocale.tm_min,
+      dateLocale.tm_sec);
+  return ecrits == 13;
+}
+
+bool date_ascii_vers_time32(const char *dateAscii, uint32_t *time32)
+{
+  if (dateAscii == nullptr || time32 == nullptr || strlen(dateAscii) != 13 ||
+      dateAscii[6] != '-')
+    return false;
+
+  for (uint8_t i = 0; i < 13; ++i)
+    if (i != 6 && !isdigit(static_cast<unsigned char>(dateAscii[i])))
+      return false;
+
+  const uint8_t annee =
+      static_cast<uint8_t>((dateAscii[0] - '0') * 10 + dateAscii[1] - '0');
+  struct tm dateLocale = {};
+  // Le format YY est interprete dans la plage 2000-2099.
+  dateLocale.tm_year = 100 + annee;
+  dateLocale.tm_mon =
+      (dateAscii[2] - '0') * 10 + dateAscii[3] - '0' - 1;
+  dateLocale.tm_mday =
+      (dateAscii[4] - '0') * 10 + dateAscii[5] - '0';
+  dateLocale.tm_hour =
+      (dateAscii[7] - '0') * 10 + dateAscii[8] - '0';
+  dateLocale.tm_min =
+      (dateAscii[9] - '0') * 10 + dateAscii[10] - '0';
+  dateLocale.tm_sec =
+      (dateAscii[11] - '0') * 10 + dateAscii[12] - '0';
+  dateLocale.tm_isdst = -1;
+
+  const time_t timestamp = mktime(&dateLocale);
+  if (timestamp < 0 ||
+      static_cast<uint64_t>(timestamp) > UINT32_MAX)
+    return false;
+
+  struct tm dateVerifiee;
+  if (localtime_r(&timestamp, &dateVerifiee) == nullptr ||
+      dateVerifiee.tm_year != 100 + annee ||
+      dateVerifiee.tm_mon !=
+          (dateAscii[2] - '0') * 10 + dateAscii[3] - '0' - 1 ||
+      dateVerifiee.tm_mday !=
+          (dateAscii[4] - '0') * 10 + dateAscii[5] - '0' ||
+      dateVerifiee.tm_hour !=
+          (dateAscii[7] - '0') * 10 + dateAscii[8] - '0' ||
+      dateVerifiee.tm_min !=
+          (dateAscii[9] - '0') * 10 + dateAscii[10] - '0' ||
+      dateVerifiee.tm_sec !=
+          (dateAscii[11] - '0') * 10 + dateAscii[12] - '0')
+    return false;
+
+  *time32 = static_cast<uint32_t>(timestamp);
+  return true;
+}
+
+static bool extraire_infos_fichier_telegram(const char *chemin,
+                                             uint8_t *emetteur,
+                                             char dateAscii[14])
+{
+  if (chemin == nullptr || emetteur == nullptr || dateAscii == nullptr)
+    return false;
+
+  const char *nom = strrchr(chemin, '/');
+  nom = (nom == nullptr) ? chemin : nom + 1;
+  if (strlen(nom) < 17 || nom[0] != 'C' || nom[2] != '-' ||
+      nom[9] != '-' || nom[16] != '-')
+    return false;
+
+  char dateFichier[14];
+  memcpy(dateFichier, nom + 3, 13);
+  dateFichier[13] = '\0';
+
+  uint32_t time32Fichier;
+  if (!date_ascii_vers_time32(dateFichier, &time32Fichier))
+    return false;
+  (void)time32Fichier;
+
+  *emetteur = static_cast<uint8_t>(nom[1]);
+  memcpy(dateAscii, dateFichier, sizeof(dateFichier));
+  return true;
+}
+
+static void tache_attente_image_telegram(void *parameter)
+{
+  (void)parameter;
+  for (;;)
+  {
+    portENTER_CRITICAL(&attente_image_telegram_mux);
+    const bool demarrageEnCours = demarrage_tache_image_telegram;
+    portEXIT_CRITICAL(&attente_image_telegram_mux);
+    if (!demarrageEnCours)
+      break;
+    vTaskDelay(1);
+  }
+
+  for (;;)
+  {
+    const uint32_t maintenant = millis();
+
+    for (uint8_t i = 0; i < NB_ATTENTES_IMAGE_TELEGRAM; ++i)
+    {
+      attente_image_telegram_s demande = {};
+      uint8_t emetteurControle = 0;
+      bool envoyer = false;
+      bool controlerTransfert = false;
+
+      portENTER_CRITICAL(&attente_image_telegram_mux);
+      attente_image_telegram_s &attente = attentes_image_telegram[i];
+      if (attente.active)
+      {
+        if (attente.fichier_recu)
+        {
+          demande = attente;
+          attente.active = false;
+          envoyer = true;
+        }
+        else if ((attente.timeout_actif &&
+                  static_cast<uint32_t>(maintenant - attente.debut_timeout) >=
+                      TIMEOUT_IMAGE_TELEGRAM_MS) ||
+                 static_cast<uint32_t>(maintenant - attente.dernier_controle) >=
+                     CONTROLE_TRANSFERT_TELEGRAM_MS)
+        {
+          attente.dernier_controle = maintenant;
+          emetteurControle = attente.emetteur;
+          controlerTransfert = true;
+        }
+      }
+      portEXIT_CRITICAL(&attente_image_telegram_mux);
+
+      if (envoyer)
+      {
+        if (limite_nb_msg_telegram(demande.emetteur) == 0)
+        {
+          char message[96];
+          snprintf(message, sizeof(message),
+                   "Detection Catalane : Cam:%c Nb detect:%u Video:%c%c",
+                   demande.emetteur,
+                   static_cast<unsigned>(demande.nb_detect), demande.code_fic,
+                   demande.code_envoye);
+          sendFileToTelegram(demande.chemin, message);
+          if (log_detail >= 3) Serial.printf("Detection Catalane : Cam:%c Nb detect:%u Video:%c%c\n\r",
+                   demande.emetteur,
+                   static_cast<unsigned>(demande.nb_detect), demande.code_fic,
+                   demande.code_envoye);
+        }
+        else
+        {
+          Serial.printf("[TELEGRAM] Image refusee par la limite pour %c\n\r",
+                        demande.emetteur);
+        }
+      }
+      else if (controlerTransfert)
+      {
+        uint8_t sourceTransfert = 0;
+        uint32_t tailleTotale = 0;
+        uint32_t tailleRecue = 0;
+        const uint8_t statut = obtenir_infos_transfert_fichier_lora(
+            &sourceTransfert, &tailleTotale, &tailleRecue);
+
+        bool expiree = false;
+        portENTER_CRITICAL(&attente_image_telegram_mux);
+        attente_image_telegram_s &attente = attentes_image_telegram[i];
+        if (attente.active && !attente.fichier_recu)
+        {
+          if (statut == 0)
+          {
+            attente.timeout_actif = false;
+          }
+          else if (statut == 1)
+          {
+            if (!attente.timeout_actif)
+            {
+              attente.timeout_actif = true;
+              attente.debut_timeout = maintenant;
+            }
+            else if (static_cast<uint32_t>(maintenant - attente.debut_timeout) >=
+                     TIMEOUT_IMAGE_TELEGRAM_MS)
+            {
+              demande = attente;
+              attente.active = false;
+              expiree = true;
+            }
+          }
+          else
+          {
+            attente.timeout_actif = false;
+          }
+        }
+        portEXIT_CRITICAL(&attente_image_telegram_mux);
+
+        if (statut == 0 && sourceTransfert == emetteurControle)
+          Serial.printf("[TELEGRAM] Transfert image en cours pour %c: %lu/%lu octets\n\r",
+                        emetteurControle, (unsigned long)tailleRecue,
+                        (unsigned long)tailleTotale);
+        else if (statut == 0)
+          Serial.printf("[TELEGRAM] Autre transfert actif (%c), attente image de %c\n\r",
+                        sourceTransfert, emetteurControle);
+        else if (statut == 1)
+          Serial.printf("[TELEGRAM] Aucun transfert actif; attente image de %c\n\r",
+                        emetteurControle);
+        else
+          Serial.printf("[TELEGRAM] Lecture transfert impossible (%u)\n\r",
+                        static_cast<unsigned>(statut));
+
+        if (expiree)
+        {
+          Serial.printf("[TELEGRAM] Delai sans transfert expire pour %c; envoi du texte seul\n\r",
+                        demande.emetteur);
+          if (limite_nb_msg_telegram(demande.emetteur) == 0)
+          {
+            char message[96];
+            snprintf(message, sizeof(message),
+                     "Detection Catalane : Cam:%c Nb detect:%u Video:%c%c",
+                     demande.emetteur,
+                     static_cast<unsigned>(demande.nb_detect), demande.code_fic,
+                     demande.code_envoye);
+            sendMsgToTelegram(message);
+            if (log_detail >= 3)
+              Serial.printf("Detection Catalane timeout : Cam:%c Nb detect:%u Video:%c%c\n\r",
+                            demande.emetteur,
+                            static_cast<unsigned>(demande.nb_detect),
+                            demande.code_fic, demande.code_envoye);
+          }
+          else
+          {
+            Serial.printf("[TELEGRAM] Message de secours refuse par la limite pour %c\n\r",
+                          demande.emetteur);
+          }
+        }
+      }
+    }
+
+    bool attenteActive = false;
+    portENTER_CRITICAL(&attente_image_telegram_mux);
+    for (uint8_t i = 0; i < NB_ATTENTES_IMAGE_TELEGRAM; ++i)
+      if (attentes_image_telegram[i].active)
+      {
+        attenteActive = true;
+        break;
+      }
+    if (!attenteActive)
+      handle_tache_attente_image_telegram = nullptr;
+    portEXIT_CRITICAL(&attente_image_telegram_mux);
+
+    if (!attenteActive)
+      vTaskDelete(nullptr);
+
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+  }
+}
+
+static bool ajouter_attente_image_telegram(uint8_t emetteur,
+                                            uint8_t nbDetect,
+                                            uint8_t codeFic,
+                                            uint8_t codeEnvoye,
+                                            uint32_t time32)
+{
+  char dateAscii[14];
+  if (!time32_vers_date_ascii(time32, dateAscii, sizeof(dateAscii)))
+  {
+    Serial.printf("[TELEGRAM] Timestamp invalide pour l'image de %c\n\r",
+                  emetteur);
+    return false;
+  }
+
+  const uint32_t maintenant = millis();
+  bool ajout = false;
+  bool demarrerTache = false;
+
+  portENTER_CRITICAL(&attente_image_telegram_mux);
+  for (uint8_t i = 0; i < NB_ATTENTES_IMAGE_TELEGRAM; ++i)
+  {
+    attente_image_telegram_s &attente = attentes_image_telegram[i];
+    if (!attente.active)
+    {
+      attente = {};
+      attente.active = true;
+      attente.emetteur = emetteur;
+      attente.nb_detect = nbDetect;
+      attente.code_fic = codeFic;
+      attente.code_envoye = codeEnvoye;
+      attente.dernier_controle = maintenant;
+      memcpy(attente.dateAscii, dateAscii, sizeof(dateAscii));
+      ajout = true;
+      break;
+    }
+  }
+
+  if (ajout && handle_tache_attente_image_telegram == nullptr &&
+      !demarrage_tache_image_telegram)
+  {
+    demarrage_tache_image_telegram = true;
+    demarrerTache = true;
+  }
+  portEXIT_CRITICAL(&attente_image_telegram_mux);
+
+  if (!ajout)
+  {
+    Serial.println("[TELEGRAM] File d'attente des images pleine");
+    return false;
+  }
+
+  if (demarrerTache)
+  {
+    TaskHandle_t nouvelleTache = nullptr;
+    if (xTaskCreate(tache_attente_image_telegram, "TgImageWait", 6144,
+                    nullptr, 1, &nouvelleTache) != pdPASS)
+    {
+      portENTER_CRITICAL(&attente_image_telegram_mux);
+      for (uint8_t i = 0; i < NB_ATTENTES_IMAGE_TELEGRAM; ++i)
+        attentes_image_telegram[i].active = false;
+      demarrage_tache_image_telegram = false;
+      portEXIT_CRITICAL(&attente_image_telegram_mux);
+      Serial.println("[TELEGRAM] Impossible de creer la tache d'attente image");
+      return false;
+    }
+
+    portENTER_CRITICAL(&attente_image_telegram_mux);
+    handle_tache_attente_image_telegram = nouvelleTache;
+    demarrage_tache_image_telegram = false;
+    portEXIT_CRITICAL(&attente_image_telegram_mux);
+  }
+  else
+  {
+    portENTER_CRITICAL(&attente_image_telegram_mux);
+    TaskHandle_t tache = handle_tache_attente_image_telegram;
+    portEXIT_CRITICAL(&attente_image_telegram_mux);
+    if (tache != nullptr)
+      xTaskNotifyGive(tache);
+  }
+
+  return true;
+}
+
+bool associer_fichier_detection_telegram(const char *chemin)
+{
+  if (chemin == nullptr)
+    return false;
+
+  const char *nom = strrchr(chemin, '/');
+  nom = (nom == nullptr) ? chemin : nom + 1;
+  if (strlen(nom) < 3 || nom[0] != 'C' || nom[2] != '-')
+    return false;
+
+  uint8_t emetteurFichier = 0;
+  char dateAsciiFichier[14];
+  if (!extraire_infos_fichier_telegram(chemin, &emetteurFichier,
+                                       dateAsciiFichier))
+  {
+    Serial.printf("[TELEGRAM] Nom d'image camera invalide: %s\n\r", nom);
+    return true;
+  }
+
+  TaskHandle_t tache = nullptr;
+  bool associe = false;
+  portENTER_CRITICAL(&attente_image_telegram_mux);
+  for (uint8_t i = 0; i < NB_ATTENTES_IMAGE_TELEGRAM; ++i)
+  {
+    attente_image_telegram_s &attente = attentes_image_telegram[i];
+    if (attente.active && !attente.fichier_recu &&
+        attente.emetteur == emetteurFichier &&
+        memcmp(attente.dateAscii, dateAsciiFichier,
+               sizeof(dateAsciiFichier)) == 0)
+    {
+      strncpy(attente.chemin, chemin, sizeof(attente.chemin) - 1);
+      attente.fichier_recu = true;
+      tache = handle_tache_attente_image_telegram;
+      associe = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&attente_image_telegram_mux);
+
+  if (associe && tache != nullptr)
+    xTaskNotifyGive(tache);
+  else if (!associe)
+    Serial.printf("[TELEGRAM] Image camera sans detection correspondante: %s\n\r",
+                  nom);
+  return true;
+}
+
+
+void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
+{
+  uint8_t emetteur = message_in[1] & 0x7F;
+
+  #ifndef END_NODE
+
+    // --------- TTTTTTTTTTTT  ----------------  Test
+
+    if ((longueur_m == 6) && (message_in[2] == 'T') &&    // T7x
+      (message_in[3] == '7') )   // T7x
+    {
+      uint8_t messag[] = "BxWDE3CcAAAA";
+      messag[7] = message_in[4];
+      messag[1] = 10;
+			envoie_mess_bin(messag);
+    }
+
+    if ((longueur_m == 6) && (message_in[2] == 'T') &&     // T8x
+      (message_in[3] == '8') )   
+    {
+			envoie_mess_ASC(0, "xAAA%c", message_in[4]);
+    }
+    if ((longueur_m == 6) && (message_in[2] == 'T') &&     // T9x
+      (message_in[3] == '9') )   
+    {
+      uint8_t messag[] = "xlAAAx";
+      messag[5] = message_in[4];
+      messag[1] = 4;
+			envoie_mess_bin(messag);
+    }
+
+    // --------- WWWWWWWWWWWWWWWWw  ----------------  Webcam
+
+    if ((longueur_m == 12) && (message_in[2] == 'W') &&
+      (message_in[3] == 'D') && (message_in[4] == 'E'))   // WDEPMCxxxx 
+      //  P:nb de détection  M:code_max_fichier(0:pas de fichier)  C:code(0:pas de fichier)
+    {
+      uint8_t nb_detect = message_in[5];
+      uint8_t code_fic = message_in[6];
+      uint8_t code_envoye = message_in[7];
+      uint32_t time32;
+      memcpy(&time32, &message_in[8], sizeof(time32));
+      Serial.printf("detection Nb Pir:%i Code:%c Envoi:%c Time:%08X\n\r", 
+        nb_detect, code_fic, code_envoye, time32);
+
+      // ajout au tableau des détections, fifo
+      const uint8_t lastIndex =
+          index_detection < NB_DETECT_PIR ? index_detection : NB_DETECT_PIR - 1;
+      for (uint8_t i = lastIndex; i > 0; --i)
+        liste_detection[i] = liste_detection[i - 1];
+
+      liste_detection[0].time32 = time32;
+      liste_detection[0].source = emetteur;
+      liste_detection[0].nb_detect = nb_detect;
+      liste_detection[0].code_fic = code_fic;
+      if (index_detection < NB_DETECT_PIR)
+        ++index_detection;
+      else
+        index_detection = NB_DETECT_PIR;
+
+      // enregistrement sur carte SD
+      #ifdef SDCARD
+        if (sdcard_ok)
+        {
+          if (createDir(SD_MMC, "/detection"))
+          {
+            File detectionFile =
+                SD_MMC.open("/detection/detections_pir", FILE_APPEND);
+            if (detectionFile)
+            {
+              detectionFile.write(
+                  reinterpret_cast<const uint8_t *>(&liste_detection[0]),
+                  sizeof(liste_detection[0]));
+              detectionFile.close();
+            }
+          }
+        }
+      #endif
+
+      // envoi message Telegram
+      if (code_envoye=='0')  //  pas de fichier image, on envoie le message immédiatement
+      {
+        uint8_t flag_envoi = limite_nb_msg_telegram(emetteur);
+        if (!flag_envoi)
+        {
+          char message[96];
+          snprintf(message, sizeof(message), "Detection Catalane : Cam:%c Nb detect:%i Video:%c%c", 
+                emetteur, nb_detect, code_fic, code_envoye);
+          sendMsgToTelegram( message);
+          if (log_detail>=3) Serial.printf("Detection Catalane : Cam:%c Nb detect:%i Video:%c%c", 
+                emetteur, nb_detect, code_fic, code_envoye);
+        }
+        else if (log_detail>=3) Serial.printf("limite atteinte");
+      }
+      else
+      {  // on attend de recevoir le fichier image pour envoyer le message
+        Serial.println("Attente reception fichier");
+        ajouter_attente_image_telegram(emetteur, nb_detect, code_fic,
+                                      code_envoye, time32);
+      }
+    }
+  #endif
+}
+
+
 
 // type5 : reception message ACTION par uart ou par page web
 uint8_t requete_action_appli(const char *reg, uint16_t data)
@@ -1067,7 +1638,9 @@ uint8_t requete_action_appli(const char *reg, uint16_t data)
 
   if (strcmp(reg, "Tel") == 0)
   {
-     envoi_message_telegram();
+    #ifdef TELEGRAM
+      sendMsgToTelegram("Test Catalane : ");
+    #endif
   }
 
   if (strcmp(reg, "Tin") == 0)
@@ -1455,4 +2028,87 @@ void envoi_temp_hygro()
     if (log_detail>=2) Serial.printf("Temp int:%.2f Humid:%.2f HA:%.2f VBatt:%.2f\n\r", Tint, Humid, HA, vbatt);
     envoi_valeur_instant(Tint, Humid, HA, vbatt);
   #endif
+}
+
+// Lit /capteurs/ sur la SD et remplit Capt[] avec les fichiers Capteur_X trouvés.
+// Les entrées sont triées par date de dernière modification décroissante (plus récent en premier),
+// puis numérotées avec ordre=100, 101, ...
+void init_capt_from_sd()
+{
+  // init tableau
+   for (uint8_t i = 0; i < NB_NODES; i++) {
+    Node[i].actif  = 1;  // inactif
+   }
+  // Structures temporaires pour trier par date (date desc = plus récent d'abord)
+  struct CaptEntry {
+    uint8_t adresse;
+    time_t  last_write;
+  };
+  CaptEntry entries[NB_NODES];
+  uint8_t count = 0;
+
+  memset(Node, 0, sizeof(Node));
+
+  File dir = SD_MMC.open("/capteurs");
+  if (!dir || !dir.isDirectory()) {
+    Serial.println("init_capt_from_sd: répertoire /capteurs introuvable");
+    return;
+  }
+
+  File entry = dir.openNextFile();
+  while (entry && count < NB_NODES) {
+    if (!entry.isDirectory()) {
+      const char *name = entry.name();
+      // Cherche le pattern "Capteur_X" (X = 1 caractère alphanumérique)
+      const char *prefix = "Capteur_";
+      const char *p = strstr(name, prefix);
+      if (p) {
+        char addrChar = p[strlen(prefix)];
+        // Le nom de fichier peut avoir une extension — on vérifie que c'est bien le bon motif
+        char next = p[strlen(prefix) + 1];
+        if (addrChar != '\0' && (next == '\0' || next == '.')) {
+          entries[count].adresse    = (uint8_t)addrChar;
+          entries[count].last_write = (time_t)entry.getLastWrite();
+          count++;
+        }
+      }
+    }
+    entry.close();
+    entry = dir.openNextFile();
+  }
+  dir.close();
+  if (log_detail>=2)Serial.printf("init_capt_from_sd: %d capteurs trouves sur la SD\n\r", count);
+
+  // Tri à bulles décroissant sur last_write (plus récent = ordre le plus bas)
+  for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t j = i + 1; j < count; j++) {
+      if (entries[j].last_write > entries[i].last_write) {
+        CaptEntry tmp = entries[i];
+        entries[i]    = entries[j];
+        entries[j]    = tmp;
+      }
+    }
+  }
+
+  // Remplissage de Capt[]
+  for (uint8_t i = 0; i < count; i++) {
+    Node[i].Add_node   = entries[i].adresse;
+    Node[i].type_node = 1; // 1=camera
+    Node[i].actif     = 2; // actif
+    Node[i].ordre     = 100 + i;
+
+    // Lecture du nom en NVS : clé "nc_X" (X = adresse du capteur)
+    char nvs_key[5];
+    snprintf(nvs_key, sizeof(nvs_key), "nc_%c", (char)entries[i].adresse);
+    String nom = preferences_nvs.getString(nvs_key, "");
+    if (nom.length() > 0) {
+      strncpy((char*)Node[i].nom_capt, nom.c_str(), sizeof(Node[i].nom_capt) - 1);
+      Node[i].nom_capt[sizeof(Node[i].nom_capt) - 1] = '\0';
+    } else {
+      // Nom par défaut si absent du NVS
+      snprintf((char*)Node[i].nom_capt, sizeof(Node[i].nom_capt), "Capt_%c", (char)entries[i].adresse);
+    }
+  }
+
+  if (log_detail>=1) Serial.printf("init_capt_from_sd: %d capteurs charges\n\r", count);
 }

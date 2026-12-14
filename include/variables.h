@@ -85,7 +85,6 @@
 
 //#define ENVOI_TEMP_HYGRO // Activer l'envoi des valeurs de température et d'humidité
 #define BTN_COUNT 1  // Nombre de boutons
-#define NB_NODES 1
 
 
 #define SDCARD
@@ -98,9 +97,12 @@
      #define CAMERA
      #define ESP32_ATTACHED_TO_STM32  // ESP32 est raccorde a un STM32 par UART; commenter pour un ESP autonome.
      #define ENVOI_LORA
+     #define NB_NODES 1
 #else
    #define ADDRESS 'B'  // Gateway ESP32   // mettre a jour aussi l'eeprom : 01VEF22:Adresse
+   #define NB_NODES 5  // 5 capteurs (camera, temp,..)
    #define ENVOI_LORA
+   #define TELEGRAM
 #endif
 
 #define LATITUDE "48.8461"  // Garches => pour récupération Temp Ext
@@ -130,6 +132,8 @@ const uint8_t MAC_SERVEUR[] = {0xB0, 0xCB, 0xD8, 0xE9, 0x0C, 0x74};
 #define MAX_TEMP 30   // taille max autorisée pour l'envoi des temp/humid
 #define SERVER_ADD 'H'
 
+constexpr uint8_t NB_MSG_TELEGRAM = 40;
+
 typedef struct __attribute__((packed)) {   // packed permet d'éviter les octets de padding ajoutés par le compilateur
     uint8_t destinataire;
     uint8_t emetteur;
@@ -155,10 +159,14 @@ typedef struct {
   uint32_t dernier_tick6s; // en 6s
   bool offset_valide;
   uint8_t num_sequentiel;
+  uint8_t actif;  // 1:inactif 2:actif
+  uint8_t ordre;  // 100 à 200
+  uint8_t nom_capt[13];
   uint16_t head;
   uint16_t tail;
   uint8_t queue_tx[NB_OCTETS_NODE_TX];
 } S_Node;
+
 
 extern S_Node Node[NB_NODES];
 
@@ -180,7 +188,7 @@ typedef struct Param {
   uint32_t max16;   // numeric upper bound
  
   uint32_t def_u16; // default numeric value (fits U8/U16/U32)
-  uint8_t rtc_vali;  // 0: not valid, 1: valid
+  uint8_t rtc_vali;  // 1: value retained in RTC RAM; 0: reload from NVS on RTC-valid boot
   const char* def_str;
   void* var;
   uint8_t size;      // taille du buffer (0 pour U8/U16)
@@ -234,6 +242,8 @@ extern uint8_t im_x_debut;
 extern uint8_t im_x_fin;
 extern uint8_t im_y_debut;
 extern uint8_t im_y_fin;
+
+extern uint8_t Lim10m, Lim1h, Lim24h;
 
 extern uint16_t val_test;
 extern uint8_t battery_level;
@@ -384,7 +394,13 @@ uint8_t capture_video_sd();
 uint8_t capture_photo_sd();
 uint8_t encodeFile();
 uint8_t decodeFile();
-void envoi_message_telegram();
+bool sendFileToTelegram(const char *path, const char *message);
+bool sendMsgToTelegram(const char *message);
+void entretien_limite_nb_msg_telegram();
+bool time32_vers_date_ascii(uint32_t time32, char *dateAscii, size_t taille);
+bool date_ascii_vers_time32(const char *dateAscii, uint32_t *time32);
+// True si l'image camera est geree ici; ne pas lancer l'envoi Telegram generique.
+bool associer_fichier_detection_telegram(const char *chemin);
 
 uint8_t  setup_camera();
 void server_routes_camera();
