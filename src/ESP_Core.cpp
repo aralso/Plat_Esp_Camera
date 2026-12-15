@@ -968,8 +968,8 @@ static void queueUartFrame(const uint8_t *data, uint16_t length)
 
   St_Message_t mess = {};
   memcpy(mess.msg, data, length);
-  for (uint8_t i=0;i<length;i++)
-    Serial.printf("%c%02X ", mess.msg[i], mess.msg[i]);
+  /*for (uint8_t i=0;i<length;i++)
+    Serial.printf("%c%02X ", mess.msg[i], mess.msg[i]);*/
   //mess.msg[length] = '\0';
   mess.longueur = length;// + 1;
   //mess.interface = UART_ROUTE_DEBUG;

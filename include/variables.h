@@ -6,7 +6,7 @@
 
 //----------    CONFIGURATION  ---------------------------
 
-//#define END_NODE // Si non defini : il s'agit de la gateway
+#define END_NODE // Si non defini : il s'agit de la gateway
 
 //-------------------------------------------------------
 

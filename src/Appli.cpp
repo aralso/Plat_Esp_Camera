@@ -35,7 +35,9 @@ WLDx : Liste des détections
 #include <ESPAsyncWebServer.h>
 #include <HTTPClient.h>
 #include <DHT.h>
-#include "surveillance.h"
+#ifndef END_NODE
+  #include "surveillance.h"
+#endif
 
 extern AsyncWebServer server;
 
@@ -126,7 +128,8 @@ struct liste_detection_s
 uint8_t index_detection=0;
 liste_detection_s liste_detection[NB_DETECT_PIR];
 
-static constexpr uint8_t SURVEILLANCE_MAX_SHAPES = 10;
+#if defined(SDCARD) && !defined(END_NODE)
+static constexpr uint8_t SURVEILLANCE_MAX_SHAPES = 15;
 static constexpr uint8_t SURVEILLANCE_HISTOGRAM_BINS = 12;
 
 struct surveillance_capteur_s
@@ -163,7 +166,6 @@ static uint8_t surveillance_nb_capteurs = 0;
 static uint8_t surveillance_nb_formes = 0;
 static bool surveillance_carte_chargee = false;
 
-#ifdef SDCARD
 static bool surveillance_nombre_json(JsonVariantConst valeur, float &resultat)
 {
   if (valeur.isNull() || valeur.is<bool>() || valeur.is<const char *>() ||
@@ -737,6 +739,7 @@ void appli_event_off(systeme_eve_t evt)
 
 }
 
+#if defined(SDCARD) && !defined(END_NODE)
 static const char *nom_capteur_surveillance(uint8_t adresse)
 {
   for (uint8_t i = 0; i < NB_NODES; ++i)
@@ -747,7 +750,6 @@ static const char *nom_capteur_surveillance(uint8_t adresse)
   return "";
 }
 
-#ifdef SDCARD
 struct surveillance_statistiques_s
 {
   uint32_t periode_a;
@@ -761,9 +763,11 @@ static bool periode_surveillance_valide(int valeur, bool periodeA)
   if (periodeA)
   {
     return (valeur == 3) || (valeur == 6) || (valeur == 12) ||
-           (valeur == 24) || (valeur == 48) || (valeur == 96);
+           (valeur == 24) || (valeur == 48) || (valeur == 96) ||
+           (valeur == 336);
   }
-  return (valeur == 15) || (valeur == 30) || (valeur == 60) ||
+  return (valeur == 5) || (valeur == 15) || (valeur == 30) ||
+         (valeur == 60) ||
          (valeur == 120) || (valeur == 240);
 }
 
@@ -802,6 +806,11 @@ static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
   for (uint8_t i = 0; i < surveillance_nb_capteurs; ++i)
     statistiques[i].age_derniere_detection = UINT32_MAX;
 
+  const uint64_t secondesA = static_cast<uint64_t>(periodeA) * 60 * 60;
+  const uint64_t secondesB = static_cast<uint64_t>(periodeB) * 60;
+  const uint64_t fenetreHistorique =
+      secondesA > (4 * secondesB) ? secondesA : (4 * secondesB);
+
   const char *chemin = "/detection/detections_pir";
   if (SD_MMC.exists(chemin))
   {
@@ -833,7 +842,7 @@ static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
       const uint64_t timestamp = detection.time32;
       if ((timestamp > static_cast<uint64_t>(maintenant)) ||
           ((static_cast<uint64_t>(maintenant) - timestamp) >=
-           static_cast<uint64_t>(96) * 60 * 60))
+           fenetreHistorique))
         continue;
 
       uint8_t indexCapteur = surveillance_nb_capteurs;
@@ -853,8 +862,6 @@ static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
       if (age < statistiques[indexCapteur].age_derniere_detection)
         statistiques[indexCapteur].age_derniere_detection =
             static_cast<uint32_t>(age);
-      const uint64_t secondesA = static_cast<uint64_t>(periodeA) * 60 * 60;
-      const uint64_t secondesB = static_cast<uint64_t>(periodeB) * 60;
       const uint32_t nombreDetections = detection.nb_detect;
       if (age < secondesA)
       {
@@ -955,18 +962,20 @@ static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
 
 void setupRoutes_appli()
 {
-  server.on("/Surveillance", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(200, "text/html", surveillance_html);
-  });
+  #ifndef END_NODE
+    server.on("/Surveillance", HTTP_GET, [](AsyncWebServerRequest *request) {
+      request->send(200, "text/html", surveillance_html);
+    });
 
-  server.on("/SurveillanceData", HTTP_GET, [](AsyncWebServerRequest *request) {
-#ifdef SDCARD
-    envoyer_donnees_surveillance(request);
-#else
-    request->send(503, "application/json",
-                  "{\"error\":\"Carte SD non disponible\"}");
-#endif
-  });
+    server.on("/SurveillanceData", HTTP_GET, [](AsyncWebServerRequest *request) {
+      #ifdef SDCARD
+        envoyer_donnees_surveillance(request);
+      #else
+        request->send(503, "application/json",
+                      "{\"error\":\"Carte SD non disponible\"}");
+      #endif
+    });
+  #endif
 }
 
 void init_rtc_variables_appli()  // initialisation si perte d'alim
@@ -2101,6 +2110,24 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
       else
         index_detection = NB_DETECT_PIR;
 
+      #ifdef SDCARD
+        if (sdcard_ok)
+        {
+          if (createDir(SD_MMC, "/detection"))
+          {
+            File detectionFile =
+                SD_MMC.open("/detection/detections_pir", FILE_APPEND);
+            if (detectionFile)
+            {
+              detectionFile.write(
+                  reinterpret_cast<const uint8_t *>(&liste_detection[0]),
+                  sizeof(liste_detection[0]));
+              detectionFile.close();
+            }
+          }
+        }
+      #endif
+
 			reponse_mess_ASC(message_in, "OK");
     }
     if ((longueur_m == 6) && (message_in[2] == 'T') &&     // T9x
@@ -2706,9 +2733,9 @@ void envoi_temp_hygro()
 // puis numérotées avec ordre=100, 101, ...
 void init_capt_from_sd()
 {
-#ifdef SDCARD
-  charger_carte_capteurs();
-#endif
+  #if defined(SDCARD) && !defined(END_NODE)
+    charger_carte_capteurs();
+  #endif
 
   // init tableau
    for (uint8_t i = 0; i < NB_NODES; i++) {

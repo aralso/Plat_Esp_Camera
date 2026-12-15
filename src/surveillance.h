@@ -57,28 +57,50 @@ const char surveillance_html[] PROGMEM = R"surveillance(
     </aside>
   </div>
   <div id="controls">
-    <label class="control">Période A
-      <input id="period-a" type="range" min="0" max="5" step="1" value="3">
+    <label class="control">Période
+      <input id="period-a" type="range" min="0" max="6" step="1" value="3">
       <output id="period-a-value">24 h</output>
     </label>
-    <label class="control">Période B
-      <input id="period-b" type="range" min="0" max="4" step="1" value="2">
+    <label class="control">Récent
+      <input id="period-b" type="range" min="0" max="5" step="1" value="3">
       <output id="period-b-value">1 h</output>
     </label>
   </div>
-  <div>Le diamètre dépend des détections en A. La couleur est rouge jusqu'à B, puis évolue vers le bleu jusqu'à 4 × B ; elle reste bleue au-delà.</div>
+  <div></div>
   <script>
-    const periodsA = [3, 6, 12, 24, 48, 96];
-    const periodsB = [15, 30, 60, 120, 240];
+    const periodsA = [3, 6, 12, 24, 48, 96, 336];
+    const periodsB = [5, 15, 30, 60, 120, 240];
     const svgNS = 'http://www.w3.org/2000/svg';
     const map = document.getElementById('map');
     const tooltip = document.getElementById('tooltip');
+    const periodAInput = document.getElementById('period-a');
+    const periodBInput = document.getElementById('period-b');
     let currentData = null;
+    let selectedSensorAddress = null;
+    let derniereRequete = 0;
+
+    function restaurerPeriode(input, key, periods) {
+      const savedPeriod = sessionStorage.getItem(key);
+      if (savedPeriod === null) return;
+      const index = periods.indexOf(Number(savedPeriod));
+      if (index >= 0) input.value = String(index);
+    }
+
+    restaurerPeriode(periodAInput, 'surveillance-period-a', periodsA);
+    restaurerPeriode(periodBInput, 'surveillance-period-b', periodsB);
 
     function svgElement(tag, attributes) {
       const element = document.createElementNS(svgNS, tag);
       Object.entries(attributes).forEach(([key, value]) => element.setAttribute(key, value));
       return element;
+    }
+
+    function formatPeriodA(hours) {
+      if (hours > 24) {
+        const days = hours / 24;
+        return `${days} jour${days === 1 ? '' : 's'}`;
+      }
+      return `${hours} h`;
     }
 
     function appendShape(shape) {
@@ -102,11 +124,13 @@ const char surveillance_html[] PROGMEM = R"surveillance(
       }
     }
 
-    function showSensor(sensor) {
+    function showSensor(sensor, periodA) {
+      selectedSensorAddress = sensor.address;
       document.getElementById('tip-title').textContent =
         `${sensor.name || sensor.address} (${sensor.address})`;
       document.getElementById('tip-counts').textContent =
-        `${sensor.countA} détection(s) en A — ${sensor.countB} en B`;
+        `${sensor.countA} détection${sensor.countA === 1 ? '' : 's'} dont ` +
+        `${sensor.countB} récente${sensor.countB === 1 ? '' : 's'}.`;
 
       const bars = document.getElementById('bars');
       bars.replaceChildren();
@@ -117,15 +141,22 @@ const char surveillance_html[] PROGMEM = R"surveillance(
         bar.style.height = `${Math.max(2, value * 100 / maximum)}%`;
         bar.title = `${value} détection(s)`;
         const label = document.createElement('span');
-        label.textContent = String(index + 1);
+        label.textContent = String(
+          periodA * (sensor.histogram.length - index) /
+          sensor.histogram.length
+        );
         bar.appendChild(label);
         bars.appendChild(bar);
       });
       tooltip.style.display = 'block';
     }
 
+    function hideTooltip() {
+      selectedSensorAddress = null;
+      tooltip.style.display = 'none';
+    }
+
     function draw(data) {
-      currentData = data;
       map.replaceChildren();
       map.setAttribute('viewBox', `0 0 ${data.width} ${data.height}`);
       (data.shapes || []).forEach(appendShape);
@@ -147,7 +178,7 @@ const char surveillance_html[] PROGMEM = R"surveillance(
           cx: sensor.x, cy: sensor.y, r: radius,
           fill: `rgb(${red},${green},${blue})`, class: 'sensor-mark'
         });
-        marker.addEventListener('click', () => showSensor(sensor));
+        marker.addEventListener('click', () => showSensor(sensor, data.periodA));
         map.appendChild(marker);
 
         const label = svgElement('text', {
@@ -159,16 +190,29 @@ const char surveillance_html[] PROGMEM = R"surveillance(
       const periodBLabel = data.periodB < 60
         ? `${data.periodB} min`
         : `${data.periodB / 60} h`;
+      const capteurLabel = data.sensors.length === 1 ? 'capteur' : 'capteurs';
       document.getElementById('status').textContent =
-        `${data.sensors.length} capteur(s) — A : ${data.periodA} h, B : ${periodBLabel}`;
+        `${data.sensors.length} ${capteurLabel} — Période : ${formatPeriodA(data.periodA)}, récent : ${periodBLabel}`;
+
+      if (selectedSensorAddress !== null) {
+        const sensor = data.sensors.find(
+          item => item.address === selectedSensorAddress
+        );
+        if (sensor) showSensor(sensor, data.periodA);
+        else hideTooltip();
+      }
     }
 
     async function refresh() {
-      const periodA = periodsA[Number(document.getElementById('period-a').value)];
-      const periodB = periodsB[Number(document.getElementById('period-b').value)];
-      document.getElementById('period-a-value').textContent = `${periodA} h`;
+      const requete = ++derniereRequete;
+      const periodA = periodsA[Number(periodAInput.value)];
+      const periodB = periodsB[Number(periodBInput.value)];
+      document.getElementById('period-a-value').textContent = formatPeriodA(periodA);
       const periodBLabel = periodB < 60 ? `${periodB} min` : `${periodB / 60} h`;
       document.getElementById('period-b-value').textContent = periodBLabel;
+      if (currentData !== null) {
+        draw(Object.assign({}, currentData, { periodA, periodB }));
+      }
       try {
         const response = await fetch(
           `/SurveillanceData?a=${periodA}&b=${periodB}`,
@@ -176,17 +220,31 @@ const char surveillance_html[] PROGMEM = R"surveillance(
         );
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        tooltip.style.display = 'none';
+        if (requete !== derniereRequete) return;
         draw(data);
+        currentData = data;
       } catch (error) {
-        document.getElementById('status').textContent = `Erreur : ${error.message}`;
+        if (requete === derniereRequete)
+          document.getElementById('status').textContent = `Erreur : ${error.message}`;
       }
     }
 
-    document.getElementById('period-a').addEventListener('input', refresh);
-    document.getElementById('period-b').addEventListener('input', refresh);
+    periodAInput.addEventListener('input', () => {
+      sessionStorage.setItem(
+        'surveillance-period-a',
+        String(periodsA[Number(periodAInput.value)])
+      );
+      refresh();
+    });
+    periodBInput.addEventListener('input', () => {
+      sessionStorage.setItem(
+        'surveillance-period-b',
+        String(periodsB[Number(periodBInput.value)])
+      );
+      refresh();
+    });
     document.getElementById('tip-close').addEventListener('click', () => {
-      tooltip.style.display = 'none';
+      hideTooltip();
     });
     refresh();
     setInterval(refresh, 60000);

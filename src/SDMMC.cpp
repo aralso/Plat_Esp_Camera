@@ -34,6 +34,7 @@ char path_c[80];
 char path_lpc[128] = {0};
 uint8_t code_encod = 'H';
 uint16_t val_imS=0, val_widS=0, val_compS=0;
+extern TimerHandle_t xTimer_Securite;
 
 
 // HTML page for SD explorer
@@ -987,6 +988,27 @@ static bool ecrire_fichier_sd_texte(const String &chemin, const String &contenu,
   return true;
 }
 
+static bool autoriser_modification_sd(AsyncWebServerRequest *request)
+{
+  const IPAddress clientIP = request->client()->remoteIP();
+  if ((clientIP[0] == 192) && (clientIP[1] == 168) &&
+      (clientIP[3] != 1))
+  {
+    #ifndef Sans_securite
+      if (xTimer_Securite != nullptr)
+      {
+        xTimerStop(xTimer_Securite, 100);
+        xTimerChangePeriod(
+            xTimer_Securite, (uint32_t)2 * 60 * (1000 / portTICK_PERIOD_MS),
+            100);
+        xTimerStart(xTimer_Securite, 100);
+      }
+    #endif
+    cpt_securite = 1;
+  }
+  return cpt_securite != 0;
+}
+
 void server_routes_SDCARD()
 {
   struct Item {
@@ -997,6 +1019,7 @@ void server_routes_SDCARD()
   };
 
   server.on("/sd", HTTP_GET, [](AsyncWebServerRequest *request) {
+    autoriser_modification_sd(request);
     request->send(200, "text/html", sd_explorer_html);
   });
 
@@ -1043,6 +1066,12 @@ void server_routes_SDCARD()
         !request->hasParam("content", true))
     {
       request->send(400, "text/plain", "Chemin ou contenu manquant");
+      return;
+    }
+
+    if (!autoriser_modification_sd(request))
+    {
+      request->send(403, "text/plain", "Modifications SD non autorisees");
       return;
     }
 
@@ -1207,6 +1236,13 @@ void server_routes_SDCARD()
     }
     if (action >= 3 && action <= 7 && out.isEmpty()) {
       request->send(400, "text/plain", "Missing or empty parameter: out");
+      return;
+    }
+    if (((action == 1) || (action == 2) || (action == 3) ||
+         (action == 4) || (action == 8)) &&
+        !autoriser_modification_sd(request))
+    {
+      request->send(403, "text/plain", "Modifications SD non autorisees");
       return;
     }
     fs::FS &fs = SD_MMC;
