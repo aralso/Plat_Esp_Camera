@@ -118,7 +118,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 </head>
 <body>
     <h2>Camera</h2>
-    <p><a href="/Surveillance">Surveillance</a></p>
+    <p><a href="/Gateway">Tableau Gateway</a> | <a href="/Surveillance">Surveillance</a></p>
     <h3></h3>
     <section class="main">
       <div id="logo">
@@ -539,7 +539,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       <br>
       <div>Nb_reset:<span  id="nb_reset" class="default-action"></div>
       <br>
-      <div>Duree_prec_fct : <span  id="duree_reset" class="default-action"></span></div>
+      <div>Duree_prec_fct : <span  id="duree_prec_fct" class="default-action"></span></div>
     </section>
 
 

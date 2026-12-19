@@ -37,6 +37,7 @@ WLDx : Liste des détections
 #include <DHT.h>
 #ifndef END_NODE
   #include "surveillance.h"
+  #include "page_gateway.h"
 #endif
 
 extern AsyncWebServer server;
@@ -958,11 +959,326 @@ static void envoyer_donnees_surveillance(AsyncWebServerRequest *request)
   serializeJson(document, reponse);
   request->send(200, "application/json", reponse);
 }
+
+static bool lire_dernieres_valeurs_capteur(uint8_t adresse, String &valeurs)
+{
+  char chemin[40];
+  snprintf(chemin, sizeof(chemin), "/Capteurs/Capteur_%c", adresse);
+  if (!SD_MMC.exists(chemin))
+    snprintf(chemin, sizeof(chemin), "/capteurs/Capteur_%c", adresse);
+  if (!SD_MMC.exists(chemin))
+  {
+    valeurs = "";
+    return true;
+  }
+
+  File fichier = SD_MMC.open(chemin, FILE_READ);
+  if (!fichier)
+    return false;
+
+  const size_t taille = fichier.size();
+  if (taille == 0)
+  {
+    fichier.close();
+    valeurs = "";
+    return true;
+  }
+  if (taille > 256)
+  {
+    if (!fichier.seek(taille - 256))
+    {
+      fichier.close();
+      return false;
+    }
+    fichier.readStringUntil('\n');
+  }
+
+  String derniereLigne;
+  while (fichier.available())
+  {
+    String ligne = fichier.readStringUntil('\n');
+    ligne.trim();
+    if (ligne.length() > 0)
+      derniereLigne = ligne;
+  }
+  fichier.close();
+
+  const int separateur = derniereLigne.indexOf(',');
+  if (separateur >= 0)
+    valeurs = derniereLigne.substring(separateur + 1);
+  else
+    valeurs = "";
+  return true;
+}
+
+static void envoyer_donnees_gateway(AsyncWebServerRequest *request)
+{
+  if (!sdcard_ok)
+  {
+    request->send(503, "application/json",
+                  "{\"error\":\"Carte SD non disponible\"}");
+    return;
+  }
+
+  const time_t maintenant = time(nullptr);
+  if (init_time == 0 || maintenant <= 0 ||
+      static_cast<uint64_t>(maintenant) > UINT32_MAX)
+  {
+    request->send(503, "application/json",
+                  "{\"error\":\"Horloge systeme non initialisee\"}");
+    return;
+  }
+
+  uint32_t detections1h = 0;
+  uint32_t detections24h = 0;
+  uint32_t detections7j = 0;
+  const char *cheminDetection = "/detection/detections_pir";
+  if (SD_MMC.exists(cheminDetection))
+  {
+    File fichier = SD_MMC.open(cheminDetection, FILE_READ);
+    if (!fichier)
+    {
+      request->send(500, "application/json",
+                    "{\"error\":\"Lecture des detections impossible\"}");
+      return;
+    }
+
+    const size_t tailleEnregistrement = sizeof(liste_detection_s);
+    const size_t tailleFichier = fichier.size();
+    const size_t tailleComplete =
+        tailleFichier - (tailleFichier % tailleEnregistrement);
+    for (size_t offset = 0; offset < tailleComplete;
+         offset += tailleEnregistrement)
+    {
+      liste_detection_s detection = {};
+      if (fichier.read(reinterpret_cast<uint8_t *>(&detection),
+                       tailleEnregistrement) != tailleEnregistrement)
+      {
+        fichier.close();
+        request->send(500, "application/json",
+                      "{\"error\":\"Erreur de lecture des detections\"}");
+        return;
+      }
+
+      const uint64_t timestamp = detection.time32;
+      if (timestamp > static_cast<uint64_t>(maintenant))
+        continue;
+      const uint64_t age = static_cast<uint64_t>(maintenant) - timestamp;
+      if (age < 7ULL * 24 * 60 * 60)
+        detections7j += detection.nb_detect;
+      if (age < 24ULL * 60 * 60)
+        detections24h += detection.nb_detect;
+      if (age < 60ULL * 60)
+        detections1h += detection.nb_detect;
+    }
+    fichier.close();
+  }
+
+  DynamicJsonDocument document(4096);
+  document["detections1h"] = detections1h;
+  document["detections24h"] = detections24h;
+  document["detections7d"] = detections7j;
+  JsonArray capteurs = document.createNestedArray("sensors");
+
+  for (uint8_t i = 0; i < NB_NODES; ++i)
+  {
+    const S_Node &node = Node[i];
+    if (node.Add_node == 0 || node.actif == 0)
+      continue;
+
+    String dernieresValeurs;
+    if (!lire_dernieres_valeurs_capteur(node.Add_node, dernieresValeurs))
+    {
+      request->send(500, "application/json",
+                    "{\"error\":\"Lecture d'un fichier capteur impossible\"}");
+      return;
+    }
+
+    JsonObject capteur = capteurs.createNestedObject();
+    char adresse[2] = {static_cast<char>(node.Add_node), '\0'};
+    char nom[sizeof(node.nom_capt) + 1];
+    size_t longueurNom = 0;
+    while (longueurNom < sizeof(node.nom_capt) &&
+           node.nom_capt[longueurNom] != '\0')
+      ++longueurNom;
+    memcpy(nom, node.nom_capt, longueurNom);
+    nom[longueurNom] = '\0';
+    if (longueurNom == 0)
+      memcpy(nom, adresse, sizeof(adresse));
+
+    char type[5];
+    if (isprint(static_cast<unsigned char>(node.type_node)))
+      snprintf(type, sizeof(type), "%c", node.type_node);
+    else
+      snprintf(type, sizeof(type), "%u",
+               static_cast<unsigned>(node.type_node));
+
+    capteur["address"] = adresse;
+    capteur["name"] = nom;
+    capteur["type"] = type;
+    capteur["lastValues"] = dernieresValeurs;
+    if ((node.dernier_timestamp_reçu != 0) &&
+        (node.dernier_timestamp_reçu <= static_cast<uint32_t>(maintenant)))
+      capteur["lastReceptionSeconds"] =
+          static_cast<uint32_t>(maintenant) - node.dernier_timestamp_reçu;
+    else
+      capteur["lastReceptionSeconds"] = nullptr;
+  }
+
+  if (document.overflowed())
+  {
+    request->send(500, "application/json",
+                  "{\"error\":\"Reponse du tableau de bord trop volumineuse\"}");
+    return;
+  }
+
+  String reponse;
+  reponse.reserve(measureJson(document));
+  serializeJson(document, reponse);
+  request->send(200, "application/json", reponse);
+}
+
+static bool lire_dernieres_lignes(const char *chemin, uint16_t nombre,
+                                  String &contenu)
+{
+  if (!SD_MMC.exists(chemin))
+  {
+    contenu = "Fichier absent sur la carte SD.";
+    return true;
+  }
+
+  File fichier = SD_MMC.open(chemin, FILE_READ);
+  if (!fichier)
+    return false;
+
+  const size_t taille = fichier.size();
+  if (taille == 0)
+  {
+    fichier.close();
+    contenu = "";
+    return true;
+  }
+  size_t debut = taille;
+  uint16_t nouvellesLignes = 0;
+  uint8_t bloc[256];
+  bool debutTrouve = false;
+  while (debut > 0 && !debutTrouve)
+  {
+    const size_t debutBloc =
+        debut > sizeof(bloc) ? debut - sizeof(bloc) : 0;
+    const size_t tailleBloc = debut - debutBloc;
+    if (!fichier.seek(debutBloc) ||
+        fichier.read(bloc, tailleBloc) != tailleBloc)
+    {
+      fichier.close();
+      return false;
+    }
+
+    for (size_t i = tailleBloc; i > 0; --i)
+    {
+      if (bloc[i - 1] == '\n' && ++nouvellesLignes > nombre)
+      {
+        debut = debutBloc + i;
+        debutTrouve = true;
+        break;
+      }
+    }
+    if (!debutTrouve)
+      debut = debutBloc;
+  }
+
+  if (!debutTrouve)
+    debut = 0;
+  const size_t longueur = taille - debut;
+  if (longueur > 32768 || !fichier.seek(debut))
+  {
+    fichier.close();
+    return false;
+  }
+
+  contenu = "";
+  contenu.reserve(longueur);
+  while (fichier.available())
+  {
+    const int caractere = fichier.read();
+    if (caractere < 0)
+    {
+      fichier.close();
+      return false;
+    }
+    contenu += static_cast<char>(caractere);
+  }
+  fichier.close();
+  return contenu.length() == longueur;
+}
+
+static void envoyer_fichier_gateway(AsyncWebServerRequest *request)
+{
+  if (!sdcard_ok)
+  {
+    request->send(503, "text/plain", "Carte SD non disponible");
+    return;
+  }
+
+  if (!request->hasParam("file") || !request->hasParam("count"))
+  {
+    request->send(400, "text/plain", "Parametres file/count requis");
+    return;
+  }
+
+  const String type = request->getParam("file")->value();
+  const int nombre = request->getParam("count")->value().toInt();
+  if ((nombre != 5) && (nombre != 15) && (nombre != 200))
+  {
+    request->send(400, "text/plain", "Nombre de lignes invalide");
+    return;
+  }
+
+  const char *chemin = nullptr;
+  if (type == "log")
+    chemin = "/log.txt";
+  else if (type == "errors")
+    chemin = "/erreurs.txt";
+  else
+  {
+    request->send(400, "text/plain", "Fichier invalide");
+    return;
+  }
+
+  String contenu;
+  if (!lire_dernieres_lignes(chemin, static_cast<uint16_t>(nombre), contenu))
+  {
+    request->send(500, "text/plain", "Lecture du fichier impossible");
+    return;
+  }
+  request->send(200, "text/plain; charset=utf-8", contenu);
+}
 #endif
 
 void setupRoutes_appli()
 {
   #ifndef END_NODE
+    server.on("/Gateway", HTTP_GET, [](AsyncWebServerRequest *request) {
+      request->send(200, "text/html", gateway_dashboard_html);
+    });
+
+    server.on("/GatewayData", HTTP_GET, [](AsyncWebServerRequest *request) {
+      #ifdef SDCARD
+        envoyer_donnees_gateway(request);
+      #else
+        request->send(503, "application/json",
+                      "{\"error\":\"Carte SD non disponible\"}");
+      #endif
+    });
+
+    server.on("/GatewayFile", HTTP_GET, [](AsyncWebServerRequest *request) {
+      #ifdef SDCARD
+        envoyer_fichier_gateway(request);
+      #else
+        request->send(503, "text/plain", "Carte SD non disponible");
+      #endif
+    });
+
     server.on("/Surveillance", HTTP_GET, [](AsyncWebServerRequest *request) {
       request->send(200, "text/html", surveillance_html);
     });
@@ -1117,9 +1433,13 @@ void enreg_24h( uint8_t veille)
   {
     if (log_detail>=3) Serial.printf("Tension Batterie : %.2f V\n\r", vbatt);
 
-    if ((Seuil_batt_arret_ESP) && (vbatt < Seuil_batt_arret_ESP) && (vbatt > 2400))
+    if ((Seuil_batt_arret_ESP) && (vbatt < Seuil_batt_arret_ESP) && (vbatt > 2000))
     {
-      writeLog('S', 7, 0, 0, "Batt Stp");
+      #ifdef SDCARD
+        write_log_SD("Batt tres faible %imV", vbatt);
+      #else
+        writeLog('S', 7, 0, 0, "Batt Stp");  // Stop batterie trop faible
+      #endif
       etat_ESP_stop = 1;
     }
     cpt24h_batt++;
@@ -1130,12 +1450,20 @@ void enreg_24h( uint8_t veille)
       //Serial.printf("Tension Batterie 24h : %.2f %.2f V\n\r", vbatt, Vbatt_Th);
       if (veille)
       {
-        writeLog('K', (uint8_t)((vbatt-2.0)*100), 0, 0, "24H_Res");
+        #ifdef SDCARD
+          write_log_SD("KeepAlive 24h : %imV", vbatt);
+        #else
+          writeLog('K', (uint8_t)((vbatt-2.0)*100), 0, 0, "24H_Res");
+        #endif
       }
       else
       {
-        if (nb_err_reseau>255) nb_err_reseau=255;
-        writeLog('K', (uint8_t)((vbatt-2.0)*100), 0, (uint8_t)nb_err_reseau, "24H_Res");
+        #ifdef SDCARD
+          write_log_SD("KeepAlive 24h : %imV  nb_err_reseau:%i", vbatt, nb_err_reseau);
+        #else
+          if (nb_err_reseau>255) nb_err_reseau=255;
+          writeLog('K', (uint8_t)((vbatt-2.0)*100), 0, (uint8_t)nb_err_reseau, "24H_Res");
+        #endif
         nb_err_reseau=0;
       }
     }
@@ -1454,7 +1782,7 @@ void detection_pir()
 
     if (!photo_video_en_cours)
     {
-      writeLog('P', code_nb_images, battery_level, cpt_detection_PIR_fenetre, "PIR nb I");
+      //writeLog('P', code_nb_images, battery_level, cpt_detection_PIR_fenetre, "PIR nb I");
 
       if (code_nb_images==1)
       {
@@ -1479,9 +1807,10 @@ void detection_pir()
         }
       }
     }
-    else
-      writeLog('E', code_nb_images, 0, 0, "PIR cour");
+    else {
+      //writeLog('E', code_nb_images, 0, 0, "PIR cour");
 
+    }
 }
 
 char* requete_status_appli(char *json_response, char *p, uint8_t type)
@@ -2070,7 +2399,51 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
 
   #ifndef END_NODE
 
-    // --------- TTTTTTTTTTTT  ----------------  Test
+
+      //   --------  BBBBBBBBBBB   ------------------
+
+      if ((longueur_m == 12) && (message_in[2] == 'B') && (message_in[3] == 'O')   // BOOecctdb
+          && (message_in[4] == 'O'))
+      {
+        uint8_t emetteur = message_in[5];
+        uint8_t cause_reset = message_in[6]-'0';
+        uint8_t classe = message_in[7]-'0';
+        uint8_t code_type = message_in[8];
+        uint8_t batterie = message_in[10];
+
+        write_log_SD("BOOT capteur:%c reset=%i classe=%i type=%c batterie=%c",
+                       emetteur, cause_reset, classe, code_type, batterie);
+
+      }
+
+      //   --------  KKKKKKKKKKK   ------------------
+
+    if ((message_in[2] == 'K') &&  (message_in[3] == 'E')  // KEAetcbddd
+       && (message_in[4] == 'A') && (longueur_m == 13) )
+    {
+        uint8_t emetteur = message_in[5];
+        uint8_t code_type = message_in[6];
+        uint8_t classe = message_in[7]-'0';
+        uint8_t batterie = message_in[8];
+        uint8_t derive_tps = message_in[9];
+        uint8_t derive_classeB = message_in[10];
+
+        uint8_t index_node;
+        if (conversion_node(emetteur, &index_node) != 1)
+        {
+          const time_t timestamp_now = time(nullptr);
+          Node[index_node].dernier_timestamp_reçu = static_cast<uint32_t>(timestamp_now);
+          Node[index_node].type_node = code_type;
+          Node[index_node].Nstatut = classe;
+          Node[index_node].actif = 1;
+        }
+
+        write_capt_SD(emetteur, "Ba:%c,Dt:%c,Dc:%c",
+                      batterie, derive_tps, derive_classeB);
+
+    }
+
+      // --------- TTTTTTTTTTTT  ----------------  Test
 
     if ((longueur_m == 6) && (message_in[2] == 'T') &&    // T7x
       (message_in[3] == '7') )   // T7x
@@ -2172,9 +2545,6 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
         }
         else
         {
-          static const char *const monthNames[] = {
-              "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
           size_t offset = 0;
 
           for (uint8_t i = 0; i < rows; ++i)
@@ -2196,7 +2566,7 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
             {
               snprintf(dateTime, sizeof(dateTime),
                        "%.2s/%s %.2s:%.2s:%.2s",
-                       dateAscii + 4, monthNames[month - 1], dateAscii + 7,
+                       dateAscii + 4, LOG_MONTHS[month - 1], dateAscii + 7,
                        dateAscii + 9, dateAscii + 11);
             }
             else
@@ -2672,8 +3042,8 @@ uint8_t enreg_valeur()
         Serial.printf("❌ Erreur envoi ESP-NOW : %d\n\r", result);
         if (log_detail>=4)
         {
-          activation_writelog();
-          writeLog('E', 8, valTemp[0]/10,  valHum[0]/10, "Esp_now");
+          //activation_writelog();
+          //writeLog('E', 8, valTemp[0]/10,  valHum[0]/10, "Esp_now");
         }
         cpt_nb_val=0;
         envoi_6s_prec = Tick_6s;  // mettre à jour le temps du dernier envoi

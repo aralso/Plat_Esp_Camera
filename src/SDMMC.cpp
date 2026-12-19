@@ -641,7 +641,7 @@ uint8_t writeFile(fs::FS &fs, const char *path, const uint8_t *buf, size_t len)
 
 uint8_t appendFile(fs::FS &fs, const char *path, const uint8_t *buf, size_t len)
 {
-  Serial.printf("Appending to file: %s\n\r", path);
+  if (log_detail>=4) Serial.printf("Appending to file: %s\n\r", path);
 
   // Ensure parent directory exists (create if missing)
   {
@@ -667,7 +667,7 @@ uint8_t appendFile(fs::FS &fs, const char *path, const uint8_t *buf, size_t len)
 
   if (written == len)
   {
-    Serial.printf("Appended %u bytes\n\r", written);
+     if (log_detail>=4) Serial.printf("Appended %u bytes\n\r", written);
     res = 0;
   }
   else

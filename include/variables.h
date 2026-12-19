@@ -6,7 +6,7 @@
 
 //----------    CONFIGURATION  ---------------------------
 
-#define END_NODE // Si non defini : il s'agit de la gateway
+//#define END_NODE // Si non defini : il s'agit de la gateway
 
 //-------------------------------------------------------
 
@@ -155,7 +155,7 @@ typedef struct {
   uint16_t nb_mess_recu;
   uint8_t Nstatut;  // bits0-1:00:inactif, 01:mode A(veille), 10:modeB(balise), 11:mode C 
   uint8_t mac_node[6];
-  uint32_t dernier_timestamp_reçu; // derniere reception de message en 6s
+  uint32_t dernier_timestamp_reçu; // derniere reception de message en s
   uint32_t dernier_tick6s; // en 6s
   bool offset_valide;
   uint8_t num_sequentiel;
@@ -382,6 +382,11 @@ void traitement_rx(St_Message_t& mess);
 uint8_t conversion_node(uint8_t emetteur, uint8_t *node);
 uint8_t requete_Get_appli(const char* var, float* valeur);
 #ifdef __cplusplus
+extern const char LOG_MONTHS[12][4];
+bool write_log_SD(const char *format, ...)
+    __attribute__((format(printf, 1, 2)));
+bool write_capt_SD(uint8_t emetteur, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
 // Lit le prefixe numerique d'une chaine ASCII terminee par NUL.
 bool Extract_numerique(const uint8_t* message, uint8_t& value);
 bool Extract_numerique(const uint8_t* message, uint16_t& value);
@@ -511,7 +516,7 @@ typedef enum {
   EVENT_ENCODE_LPC,
   EVENT_DECODE_LPC,
   EVENT_UART1,
-   EVENT_HTTP_ROOT_CHECK,
+   EVENT_TEST_RESEAU,
    EVENT_NETWORK_INIT_DONE,
    EVENT_TIME_SYNC,
    EVENT_ENVOI_FICHIER_LORA,

@@ -67,6 +67,7 @@ W:Webcam : WEZa : arret transfert de fichier
 
 #define DELAI_PING  180  // en secondes, pour le websocket
 #define TIMEOUT_HTTP 10000 // en millisecondes, pour les requetes web par message
+#define PERIODE_TEST_RESEAU 9  // en minutes
 
 #define DEBUG_ETHERNET_WEBSERVER_PORT Serial
 
@@ -130,6 +131,11 @@ static bool eth_connected = false;
   #include "SDMMC.h"
 #endif
 
+const char LOG_MONTHS[12][4] = {
+    "Jan", "Fev", "Mar", "Avr", "Mai", "Jun",
+    "Jul", "Aou", "Sep", "Oct", "Nov", "Dec"};
+
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -160,7 +166,9 @@ extern "C" {
 
 uint8_t err_wifi_repet;  // permet de resetter si le wifi ne se rétablit pas au bout de 4 jours
 uint16_t Seuil_batt_arret_ESP;  // millivolt
-RTC_NOINIT_ATTR uint8_t pas_de_veille;
+int32_t duree_prec_fct;                  // duree du precedent fct, en minutes
+
+    RTC_NOINIT_ATTR uint8_t pas_de_veille;
 
 RTC_NOINIT_ATTR uint16_t prolong_veille;
 RTC_NOINIT_ATTR uint8_t action_stockage;
@@ -209,6 +217,8 @@ void setup_2();
 void setup_3();
 void setupRoutes_appli();
 uint8_t connectWiFiWithDiagnostic();
+uint8_t reConnectWifi();
+uint8_t testConnexionGoogle();
 static void testBoardGpioPins();
 void traitement_recalage_espnow(uint8_t node);
 void Capteur_message_recu(St_Message_t &msg);
@@ -543,6 +553,9 @@ RTC_NOINIT_ATTR uint8_t mode_rapide;
 RTC_NOINIT_ATTR uint16_t nb_reset;
 uint32_t time_reset0;  // temps lors du precedent reset
 uint32_t time_reset1;  // temps lors reset actuel
+static bool previousFunctionDurationSaved = false;
+static bool previousFunctionDurationInProgress = false;
+static portMUX_TYPE previousFunctionDurationMux = portMUX_INITIALIZER_UNLOCKED;
 
 uint8_t etat_connect_ethernet = 0;
 
@@ -563,9 +576,12 @@ static QueueHandle_t httpProtocolReplyQueue = nullptr;
 
 static portMUX_TYPE httpRequestLogMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t httpRequestLogSequence = 0;
-static portMUX_TYPE rootAvailabilityEventMux = portMUX_INITIALIZER_UNLOCKED;
-static bool rootAvailabilityEventPending = false;
-static TimerHandle_t rootAvailabilityTimer = NULL;
+static portMUX_TYPE testReseauEventMux = portMUX_INITIALIZER_UNLOCKED;
+static bool testReseauEventPending = false;
+static TimerHandle_t TestReseauTimer = NULL;
+static bool wifiNetworkMonitoringEnabled = false;
+static bool wifiNetworkTestPassed = false;
+static uint8_t wifiReconnectsRemaining = 0;
 
 uint32_t logRootHttpRequest(AsyncWebServerRequest *request)
 {
@@ -595,69 +611,81 @@ uint32_t logRootHttpRequest(AsyncWebServerRequest *request)
   return request_id;
 }
 
-static void rootAvailabilityTimerCallback(TimerHandle_t)
+static void testReseauTimerCallback(TimerHandle_t)
 {
-  portENTER_CRITICAL(&rootAvailabilityEventMux);
-  bool should_send = !rootAvailabilityEventPending;
-  rootAvailabilityEventPending = true;
-  portEXIT_CRITICAL(&rootAvailabilityEventMux);
+  portENTER_CRITICAL(&testReseauEventMux);
+  bool should_send = !testReseauEventPending;
+  testReseauEventPending = true;
+  portEXIT_CRITICAL(&testReseauEventMux);
   if (!should_send) {
     return;
   }
 
-  systeme_eve_t event = { EVENT_HTTP_ROOT_CHECK, 0 };
+  systeme_eve_t event = { EVENT_TEST_RESEAU, 0 };
   if (eventQueue == NULL || xQueueSend(eventQueue, &event, 0) != pdTRUE) {
-    portENTER_CRITICAL(&rootAvailabilityEventMux);
-    rootAvailabilityEventPending = false;
-    portEXIT_CRITICAL(&rootAvailabilityEventMux);
-    Serial.printf("[HTTP /] ERREUR: impossible d'envoyer le controle au sequenceur\n\r");
+    portENTER_CRITICAL(&testReseauEventMux);
+    testReseauEventPending = false;
+    portEXIT_CRITICAL(&testReseauEventMux);
+    Serial.printf("[RESEAU] ERREUR: impossible d'envoyer le controle au sequenceur\n\r");
   }
 }
 
-static void checkRootAvailability()
+static void markWiFiNetworkReady(bool resetRetryBudget)
 {
-  // Use lwIP loopback to test the HTTP route without routing through the network.
-  IPAddress root_ip(127, 0, 0, 1);
+  if (resetRetryBudget)
+    wifiReconnectsRemaining = 2;
+  etat_connect_ethernet = 2;
+  eth_connected = true;
+  network_available = true;
+  if (networkEventGroup != NULL)
+    xEventGroupSetBits(networkEventGroup, NETWORK_READY_BIT);
 
-  String url = "http://" + root_ip.toString() + "/";
-  HTTPClient http;
-  http.setConnectTimeout(1000);
-  http.setTimeout(1500);
-  if (!http.begin(url)) {
-    Serial.printf("[HTTP /] INDISPONIBLE: begin() echoue url=%s t=%lu\n\r",
-                  url.c_str(),
-                  (unsigned long)millis());
-    return;
+  if (init_time != 4) {
+    sntp_set_time_sync_notification_cb(sntpTimeSyncCallback);
+    configTzTime(timeZone, ntpServer);
   }
 
-  uint32_t check_started = millis();
-  int status = http.GET();
-  uint32_t elapsed = millis() - check_started;
-  if (status == HTTP_CODE_OK) {
-    Serial.printf("[HTTP /] DISPONIBLE code=%d delai=%lu ms ip=%s heap=%u\n\r",
-                  status,
-                  (unsigned long)elapsed,
-                  root_ip.toString().c_str(),
-                  (unsigned)ESP.getFreeHeap());
-  } else {
-    Serial.printf("[HTTP /] INDISPONIBLE code=%d erreur=%s delai=%lu ms ip=%s heap=%u\n\r",
-                  status,
-                  http.errorToString(status).c_str(),
-                  (unsigned long)elapsed,
-                  root_ip.toString().c_str(),
-                  (unsigned)ESP.getFreeHeap());
+  if (pending_file_upload) {
+    systeme_eve_t event = { EVENT_NETWORK_INIT_DONE, 0 };
+    if (eventQueue == NULL || xQueueSend(eventQueue, &event, 0) != pdTRUE)
+      Serial.println("[RESEAU] ERREUR: impossible de notifier le retour du Wi-Fi.");
   }
-  http.end();
 }
 
-static void startRootAvailabilityTimer()
+static void checkWiFiNetwork()
 {
-  if (rootAvailabilityTimer == NULL) {
-    Serial.printf("[HTTP /] ERREUR: timer de controle non cree\n\r");
+  if (testConnexionGoogle() == 0) {
+    wifiNetworkTestPassed = true;
+    Serial.printf("[WiFi] test reseau reussi ip=%s\n\r",
+                  WiFi.localIP().toString().c_str());
+    markWiFiNetworkReady(true);
     return;
   }
-  if (xTimerStart(rootAvailabilityTimer, 0) != pdPASS) {
-    Serial.printf("[HTTP /] ERREUR: impossible de demarrer le timer de controle\n\r");
+
+  wifiNetworkTestPassed = false;
+  ++nb_err_reseau;
+  Serial.printf("[WiFi] test reseau en echec (status=%d), echecs du jour=%u.\n\r",
+                (int)WiFi.status(), (unsigned)nb_err_reseau);
+  if (wifiReconnectsRemaining == 0)
+    return;
+
+  --wifiReconnectsRemaining;
+  Serial.printf("[WiFi] tentative de reconnexion; tentatives restantes=%u.\n\r",
+                (unsigned)wifiReconnectsRemaining);
+  if (reConnectWifi() == 0 && WiFi.status() == WL_CONNECTED) {
+    Serial.println("[WiFi] liaison Wi-Fi retablie; verification Internet au prochain cycle.");
+    markWiFiNetworkReady(false);
+  }
+}
+
+static void startTestReseauTimer()
+{
+  if (TestReseauTimer == NULL) {
+    Serial.printf("[RESEAU] ERREUR: TestReseauTimer non cree\n\r");
+    return;
+  }
+  if (xTimerStart(TestReseauTimer, 0) != pdPASS) {
+    Serial.printf("[RESEAU] ERREUR: impossible de demarrer TestReseauTimer\n\r");
   }
 }
 
@@ -731,12 +759,11 @@ RTC_NOINIT_ATTR uint8_t skip_graph;
 
 
 void init_time_ps();
+static void savePreviousFunctionDuration();
 int myLogPrinter(const char *fmt, va_list args);
 const char* dumpTasksInfo();
 void setupRoutes();
 void startWebServer();
-uint8_t reConnectWifi();
-uint8_t testConnexionGoogle();
 uint8_t testHttpServerLocal();
 void recep_message(char *messa);
 void connectWebSocket();
@@ -866,7 +893,7 @@ void vTimerSecuriteCallback(TimerHandle_t xTimer)
   cpt_securite = 0;
 }
 
-// timeout chaque 3 minute : (test wifi)
+// Timer conservé pour un usage ultérieur.
 void vTimer3minCallback(TimerHandle_t xTimer)
 {
     systeme_eve_t evt = { EVENT_3min, 0 };
@@ -1297,7 +1324,9 @@ void taskHandler(void *parameter) {
             switch (evt.type) {
 
                 case EVENT_INIT: {
-                  if (log_detail>=4) Serial.println("Event_init");
+                  // n'est déclenché au boot, au bout de 10s que si le temps n'est pas déja synchronisé
+                  // le temps peut précédemment déja etre synchronisé soit parce que rtc=1, soit parce que init_time_ps a fonctionné
+                  if (log_detail >=4) Serial.println("Event_init");
                   if (!cpt_init)
                   {
                     init_10_secondes();
@@ -1329,6 +1358,7 @@ void taskHandler(void *parameter) {
                 }
                 break;
                 case EVENT_TIME_SYNC:
+                  savePreviousFunctionDuration();
                   if (init_time != 4) init_time_ps();
                   if (init_time >= 3) xTimerStop(xTimer_Init, 100);
                   break;
@@ -1419,13 +1449,11 @@ void taskHandler(void *parameter) {
                     traiter_reception_fichier_lora_event(evt.path);
                     break;
                 #endif
-                 case EVENT_HTTP_ROOT_CHECK:
-                 if (log_detail>=3) {
-                    checkRootAvailability();
-                    portENTER_CRITICAL(&rootAvailabilityEventMux);
-                    rootAvailabilityEventPending = false;
-                    portEXIT_CRITICAL(&rootAvailabilityEventMux);
-                 }
+                 case EVENT_TEST_RESEAU:
+                    checkWiFiNetwork();
+                    portENTER_CRITICAL(&testReseauEventMux);
+                    testReseauEventPending = false;
+                    portEXIT_CRITICAL(&testReseauEventMux);
                   break;
 
                 case EVENT_GPIO_OFF:
@@ -1581,50 +1609,35 @@ void taskHandler(void *parameter) {
                   #ifdef WatchDog
                     esp_task_wdt_reset();
                   #endif
-                  uint8_t test_goog=0, test_wifi=3;
-                  getLocalTime(&timeinfo);  // déclenche resynchro réseau à chaque appel. 5s si pb reseau
-
-                  // faire un ping pour vérifier que la liaison IP fonctionne
-                  if (mode_reseau==13)
-                  {
-                    test_goog = testConnexionGoogle();
-                    test_wifi = WiFi.status();
-                  }
-                  #ifndef NO_RESEAU
-                    if (mode_reseau != 14)
-                      test_wifi = WiFi.status();
-                  #endif
-
-                  /*uint8_t test_http = testHttpServerLocal();
-                  test_http=0;
-                  if (test_http)
-                    log_erreur(Code_erreur_http_local,test_http, 0);*/
-
-                  vTaskDelay(1000/ portTICK_PERIOD_MS);
-
-                  if ((test_wifi!=3) || (test_goog))  // relance wifi
-                  {
-                    #ifndef NO_RESEAU
-                      log_erreur(Code_erreur_wifi, test_wifi, test_goog);
-                      if (err_wifi_repet > 2)  // au bout de 4 jours sans reseau => reset
-                      {
-                        // reset
-                        writeLog('S', 8, 0, 0, "Boot wi");
-                        ESP.restart();
-                      }
-                      else // premieres erreurs
-                      {
-                        err_wifi_repet=1;
-                        server.end();  // sécuriser l'état précédent
-                        if (mode_reseau!=14)
-                          reConnectWifi();
-                        startWebServer();
-                      }
-                    #endif
-                  }
-
+                  const bool wifiFailedAtDailyCheck =
+                      wifiNetworkMonitoringEnabled && !wifiNetworkTestPassed;
+                  const uint8_t dailyNetworkErrors = static_cast<uint8_t>(
+                      nb_err_reseau > 255 ? 255 : nb_err_reseau);
+                  if (wifiFailedAtDailyCheck)
+                    log_erreur(Code_erreur_wifi, (uint8_t)WiFi.status(),
+                               dailyNetworkErrors);
                   enreg_24h(0);
 
+                  if (wifiNetworkMonitoringEnabled)
+                  {
+                    if (wifiFailedAtDailyCheck)
+                    {
+                      if (err_wifi_repet > 2)
+                      {
+                      #ifdef SDCARD
+                          write_log_SD("Restart car plus de reseau");
+                      #else
+                          writeLog('S', 8, 0, 0, "Boot wi");
+                      #endif
+                        ESP.restart();
+                      }
+                      ++err_wifi_repet;
+                    }
+                    else
+                    {
+                      err_wifi_repet = 0;
+                    }
+                  }
                   break;
                 }
 
@@ -2460,16 +2473,15 @@ void setup()
     eventQueue = xQueueCreate(50, sizeof(systeme_eve_t));
     if (eventQueue == NULL) Serial.println("[INIT] erreur creation eventQueue");
 
-    // ce timer déclenche checkRootAvailability-) qui fait un get vers 127.0.0.1
-    // qui entre dans la route '/'   // 1m30 ou 5min
-     rootAvailabilityTimer = xTimerCreate(
-        "HttpRoot",
-        pdMS_TO_TICKS(300000),
+    // Test réseau et reconnexion limitée à deux tentatives par interruption.
+     TestReseauTimer = xTimerCreate(
+        "TestReseauTimer",
+        pdMS_TO_TICKS(PERIODE_TEST_RESEAU * 60 * 1000),
         pdTRUE,
         NULL,
-        rootAvailabilityTimerCallback);
-    if (rootAvailabilityTimer == NULL) {
-      Serial.printf("[HTTP /] ERREUR: impossible de creer le timer de controle\n\r");
+        testReseauTimerCallback);
+    if (TestReseauTimer == NULL) {
+      Serial.printf("[RESEAU] ERREUR: impossible de creer TestReseauTimer\n\r");
     }
 
     // création de la queue de reception des message uart
@@ -2540,6 +2552,7 @@ void setup()
 
   // lecture nvs : 9 millisecondes pour 37 paramètres
   preferences_nvs.begin("NVS_App", false);
+  savePreviousFunctionDuration();
 
   // incrémentation nb de reset en nvs
   nb_reset = preferences_nvs.getUShort("nb_reset", 0);
@@ -2653,8 +2666,14 @@ void setup()
         delay(500 + random(1, 1001) );
       }
 
-      if (boot_rapide < 3) writeLog('R', resetReason0, rtc_valid, wakeup_reason, "Reset"); // 120 millis
-
+      if (boot_rapide < 3) 
+      {
+        //#ifdef SDCARD // heure et SDcard non encore initialisés
+        //  write_log_SD("Reset raison:%i rtc:%i wakeup:%i", resetReason0, rtc_valid, wakeup_reason);
+        //#else
+          writeLog('R', resetReason0, rtc_valid, wakeup_reason, "Reset"); // 120 millis
+        //#endif
+      }
       if (boot_rapide < 2) delay(500);
 
       if (log_detail>=4)
@@ -2692,8 +2711,8 @@ void setup()
     xTimer_Masq= xTimerCreate ("Masq", (uint32_t)5*(1000/portTICK_PERIOD_MS), pdFALSE, (void *) 0, vTimerMasqCallback);
     if (xTimer_Masq == NULL)  Serial.println("Erreur : timer xTimer_Masq non cree !");
 
-    // Timer chaque 3 minutes pour test wifi
-    xTimer_3min= xTimerCreate ("3min", (uint32_t)9*60*(1000/portTICK_PERIOD_MS), pdTRUE, (void *) 0, vTimer3minCallback);  // 3 minutes -> 9 minutes
+    // Timer conservé, non démarré; réservé à un usage ultérieur.
+    xTimer_3min= xTimerCreate ("3min", (uint32_t)9*60*(1000/portTICK_PERIOD_MS), pdTRUE, (void *) 0, vTimer3minCallback);
     if (xTimer_3min == NULL)  Serial.println("Erreur : timer xTimer_3min non cree !");
 
     // Timer chaque 24heures
@@ -2802,7 +2821,11 @@ void setup()
     }
   }
 
-  Serial.printf("fin setup: %i ms\n\r", millis());
+  if (log_detail>=2) Serial.printf("fin setup: %i ms\n\r", millis());
+  #ifdef SDCARD
+    write_log_SD("RESET  raison:%i reveil:%i rtc:%i wakeup:%i prec_reset:%ih rapide:%i log_detail:%i time:%i",
+       resetReason0, type_reveil,rtc_valid, wakeup_reason,  boot_rapide, duree_prec_fct/60, log_detail, init_time);
+  #endif
 
   #ifdef WATCHDOG
     esp_task_wdt_delete(NULL); // desinscription de la tache setup/loop de la surveillance watchdog : permet d'éviter le reset_wdt dans la tache loop
@@ -2855,6 +2878,8 @@ static void initializeNetworkAndServices()
       }
       else
       {
+        wifiNetworkMonitoringEnabled = true;
+        wifiReconnectsRemaining = 2;
         #ifdef DEBUG
           storeIPAddress(local_ip, Slocal_ip);
           storeIPAddress(gateway, Sgateway);
@@ -2878,7 +2903,6 @@ static void initializeNetworkAndServices()
           networkAvailable = true;
           etat_connect_ethernet = 2;
           eth_connected = true;
-          xTimerStart(xTimer_3min, 100);
         }
         else
         {
@@ -2903,7 +2927,6 @@ static void initializeNetworkAndServices()
         Serial.println("Connecté Ethernet");
         etat_connect_ethernet = 2;
         networkAvailable = true;
-        xTimerStart(xTimer_3min, 100);
       }
       else
       {
@@ -2926,7 +2949,8 @@ static void initializeNetworkAndServices()
                   (int)WiFi.status());
     setupRoutes();
     server.begin();
-    startRootAvailabilityTimer();
+    if (wifiNetworkMonitoringEnabled)
+      startTestReseauTimer();
     if (log_detail>=3) Serial.printf("[HTTP] initial server started t=%lu ip=%s heap=%u\n\r",
                   (unsigned long)millis(),
                   WiFi.localIP().toString().c_str(),
@@ -2977,7 +3001,7 @@ static void initializeNetworkAndServices()
     ArduinoOTA.begin();
     if (boot_rapide < 2)
     {
-      if (log_detail>=3) Serial.println("Fenêtre OTA 5 secondes...");
+      if (log_detail>=3) Serial.println("Fenetre OTA 5 secondes...");
       unsigned long start = millis();
       while (millis() - start < 5000)
       {
@@ -3174,8 +3198,14 @@ void log_erreur(uint8_t code, uint8_t valeur, uint8_t val2)  // Code:1:Tint, 2:T
   Serial.printf("date de l'erreur:%i:%i:%i\n\r", timeinfo.tm_mday, timeinfo.tm_hour, timeinfo.tm_min);
   delay(100);
 
-  if (code >3)  writeLog('E', code, valeur, val2, "Err"); // pas de write pour Tint, Text, Heure
-
+  if (code >3)  
+  {
+    #ifdef SDCARD
+      write_log_SD("Erreur : Code:%i val1:%i val2:%i", code, valeur, val2);
+    #else
+      writeLog('E', code, valeur, val2, "Err"); // pas de write pour Tint, Text, Heure
+    #endif
+  }
 }
 
 void printHexByte(byte b) {
@@ -3512,6 +3542,7 @@ uint8_t requete_Set(uint8_t type, const char* param, const char* valStr)
         settimeofday(&tv, NULL);
         getLocalTime(&timeinfo,400);
         Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
+        savePreviousFunctionDuration();
         res = 0;
       }
 
@@ -3525,6 +3556,7 @@ uint8_t requete_Set(uint8_t type, const char* param, const char* valStr)
         settimeofday(&tv, NULL);
         getLocalTime(&timeinfo,400);
         Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
+        savePreviousFunctionDuration();
         res = 0;
       }
 
@@ -3842,6 +3874,9 @@ uint8_t requete_Set_Action(const char *reg, uint16_t data)
     {
       res = 0;
       uint8_t val1 =  data; //strtoul(data, NULL, 10);
+      #ifdef SDCARD
+        write_log_SD("Log manuel : val:%i", val1);
+      #endif
       writeLog('Z', 2, val1, 0, "Log");
       strcpy(buffer_dmp, "OK");
     }
@@ -3916,7 +3951,11 @@ uint8_t requete_Set_Action(const char *reg, uint16_t data)
     if (strcmp(reg, "RS0") == 0)
     {
       res=0;
-      writeLog('S', 9, 0, 0, "Boot S");
+      #ifdef SDCARD
+        write_log_SD("Reboot manuel RS0 - rtc=0");
+      #else
+        writeLog('S', 9, 0, 0, "Boot S");
+      #endif
       delay(1000);
       rtc_magic = 0x08843211;
       esp_restart();  // Redémarrage logiciel en redemarrant la RTC RAM
@@ -3926,7 +3965,11 @@ uint8_t requete_Set_Action(const char *reg, uint16_t data)
     if (strcmp(reg, "RS1") == 0)
     {
       res=0;
-      writeLog('S', 9, 0, 0, "Boot S");
+      #ifdef SDCARD
+        write_log_SD("Reboot manuel RS1 - soft");
+      #else
+        writeLog('S', 9, 0, 0, "Boot S");
+      #endif
       delay(1000);
       esp_restart();  // Redémarrage logiciel sans effacer la RTC RAM
     }
@@ -3937,7 +3980,11 @@ uint8_t requete_Set_Action(const char *reg, uint16_t data)
       res=0;
       uint8_t var1=0;
       int *ptr = nullptr;
-      writeLog('S', 9, 0, 0, "Boot P");
+      #ifdef SDCARD
+        write_log_SD("Reboot manuel RS2 - crash");
+      #else
+        writeLog('S', 9, 0, 0, "Boot P");
+      #endif
       Serial.println("Crash imminent...");
       delay(2000);
 
@@ -4389,7 +4436,11 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
       if (valeur == 13) {
         //ESP.restart();
         res = 0;
-        writeLog('S', 9, 0, 0, "Boot W");
+        #ifdef SDCARD
+          write_log_SD("Reboot manuel par watchdog");
+        #else
+          writeLog('S', 9, 0, 0, "Boot W");
+        #endif
         delay(500);
         //param_wdt_delay = WDT_TIMEOUT * 12;
         esp_restart();  // Redémarrage logiciel sans effacer la RTC RAM
@@ -4479,6 +4530,7 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
       if (setRtcDateFromNumericValue(valeur))
       {
         init_time = 4;
+        savePreviousFunctionDuration();
         res = 0;
       }
     }
@@ -4488,6 +4540,7 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
       if (setRtcTimeFromNumericValue(valeur))
       {
         init_time = 4;
+        savePreviousFunctionDuration();
         res = 0;
       /*  uint8_t hh;
         uint8_t mm;
@@ -4588,8 +4641,6 @@ void requete_status(char *json_response, uint8_t socket, uint8_t type)
   static bool lecture_en_cours = false;
   static unsigned long derniere_lecture = 0;
 
-  unsigned long mill = millis();
-
   #ifdef ESP_VEILLE
     // Attendre au moins 2 secondes
    /* if (mill - derniere_lecture < DHT22_MIN_INTERVAL_MS) {
@@ -4623,11 +4674,25 @@ void requete_status(char *json_response, uint8_t socket, uint8_t type)
   //if (Text_erreur) Text = 15;
 
 
-  unsigned long sec = mill / 1000;  // 65000
-  int min = (sec / 60) % 60;  //
-  int hour = (sec / 3600) % 24;
-  int day = (sec / 3600 / 24);
-  snprintf(St_Uptime, 30, "%d jours %d heures %d min", day, hour, min);
+  const uint64_t uptimeSeconds =
+      static_cast<uint64_t>(esp_timer_get_time()) / 1000000ULL;
+  if (uptimeSeconds < 3600ULL)
+  {
+    const unsigned minutes = static_cast<unsigned>(uptimeSeconds / 60ULL);
+    snprintf(St_Uptime, sizeof(St_Uptime), "%u min", minutes);
+  }
+  else if (uptimeSeconds < 86400ULL)
+  {
+    const unsigned hours = static_cast<unsigned>(uptimeSeconds / 3600ULL);
+    snprintf(St_Uptime, sizeof(St_Uptime), "%u heure%s",
+             hours, hours == 1 ? "" : "s");
+  }
+  else
+  {
+    const uint32_t days = static_cast<uint32_t>(uptimeSeconds / 86400ULL);
+    snprintf(St_Uptime, sizeof(St_Uptime), "%u jour%s",
+             static_cast<unsigned>(days), days == 1 ? "" : "s");
+  }
 
 
   TickType_t now = xTaskGetTickCount();
@@ -4646,10 +4711,11 @@ void requete_status(char *json_response, uint8_t socket, uint8_t type)
   p += sprintf(p, "\"heure_string\":%s,", heure_string);
   p += sprintf(p, "\"uptime\":\"%s\",", St_Uptime);
   p += sprintf(p, "\"nb_reset\":%i,", nb_reset);
-  p += sprintf(p, "\"duree_reset\":\"%s\",", duree_RESET);
+  p += sprintf(p, "\"duree_prec_fct\":\"%s\",", duree_RESET);
   uint8_t modif=0;
   if (cpt_securite) modif=1;
   p += sprintf(p, "\"codeR_secu\":%i,", modif);
+  p += sprintf(p, "\"codeT_secu\":%i,", modif);
   p += sprintf(p, "\"coche_secu\":%i,", modif);
 
   p += sprintf(p, "\"periode_cycle\":%d,", periode_cycle);
@@ -4944,6 +5010,7 @@ static bool setProtocolTime(const uint8_t *text)
   if (!commitProtocolLocalTime(&localTime))
     return false;
   init_time = 4;
+  savePreviousFunctionDuration();
   return true;
 }
 
@@ -4974,6 +5041,7 @@ static bool setProtocolDate(const uint8_t *text)
   if (!commitProtocolLocalTime(&localTime))
     return false;
   init_time = 4;
+  savePreviousFunctionDuration();
   return true;
 }
 
@@ -4986,6 +5054,7 @@ static bool setProtocolTimestamp(uint32_t timestamp)
 
   init_time = 4;
   localtime_r(&tv.tv_sec, &timeinfo);
+  savePreviousFunctionDuration();
   return true;
 }
 
@@ -5713,7 +5782,7 @@ static bool traitementHeureDate(uint8_t *message_in, uint8_t messageLength) // m
 }
 
 //long mess ascii :  DEHLHcr => 6
-// long mess binaire : 6 -> DE3HLH => 
+// long mess binaire : 6 -> DE3HLH 
 void traitement_rx(St_Message_t& mess)
 {
   uint8_t *message_in = (uint8_t *)mess.msg;
@@ -5765,10 +5834,15 @@ void traitement_rx(St_Message_t& mess)
       Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur));
       if (!local) Serial.printf("route=%i ", route);
 
-      for (uint8_t i = 0; i < 4; ++i)  // affichage 3 premiers Ascii
+      uint16_t longueur_affichage = mess.longueur;
+      if (longueur_affichage > 0 &&
+          message_in[longueur_affichage - 1] == '\r')
+        --longueur_affichage;
+
+      for (uint8_t i = 0; i < 4 && i < longueur_affichage; ++i)  // affichage 3 premiers Ascii
         { if (i!=2) Serial.printf("%c", message_in[i]&0x7F); }
 
-      for (uint8_t i = 4; i < mess.longueur; ++i)
+      for (uint16_t i = 4; i < longueur_affichage; ++i)
       {
         Serial.printf(" ");
         if ((message_in[i] >= 0x20) && (message_in[i] <= 0x7E))
@@ -5781,7 +5855,11 @@ void traitement_rx(St_Message_t& mess)
     {
       Serial.printf("Recu :lg=%u ", static_cast<unsigned>(mess.longueur));
       if (!local) Serial.printf("route=%i ", route);
-      Serial.write(message_in, mess.longueur);
+      uint16_t longueur_affichage = mess.longueur;
+      if (longueur_affichage > 0 &&
+          message_in[longueur_affichage - 1] == '\r')
+        --longueur_affichage;
+      Serial.write(message_in, longueur_affichage);
       Serial.println();
     }
   }
@@ -5885,6 +5963,12 @@ void traitement_rx(St_Message_t& mess)
       if ((longueur_m >= 5) && (message_in[2] == 'N') &&
           (message_in[3] == 'L') && (message_in[4] == 'i'))
       {
+        const time_t timestamp_now = time(nullptr);
+        const bool timestamp_valide =
+            init_time != 0 && timestamp_now > 0 &&
+            static_cast<uint64_t>(timestamp_now) <= UINT32_MAX;
+        const uint32_t timestamp32_now =
+            timestamp_valide ? static_cast<uint32_t>(timestamp_now) : 0;
         uint8_t nodes_found = 0;
         for (uint8_t i = 0; i < NB_NODES; ++i)
         {
@@ -5892,37 +5976,45 @@ void traitement_rx(St_Message_t& mess)
             continue;
 
           ++nodes_found;
-          const uint32_t elapsedTicks =
-              static_cast<uint32_t>(Tick_6s - Node[i].dernier_timestamp_reçu);
-          const uint64_t elapsedSeconds =
-              static_cast<uint64_t>(elapsedTicks) * 6ULL;
           char elapsedTime[32];
-          if (elapsedSeconds < 150ULL)
+          if (!timestamp_valide ||
+              Node[i].dernier_timestamp_reçu == 0 ||
+              Node[i].dernier_timestamp_reçu > timestamp32_now)
           {
-            snprintf(elapsedTime, sizeof(elapsedTime), "%llu seconde%s",
-                     static_cast<unsigned long long>(elapsedSeconds),
-                     elapsedSeconds == 1ULL ? "" : "s");
-          }
-          else if (elapsedSeconds < 150ULL * 60ULL)
-          {
-            const uint64_t elapsedMinutes = elapsedSeconds / 60ULL;
-            snprintf(elapsedTime, sizeof(elapsedTime), "%llu minute%s",
-                     static_cast<unsigned long long>(elapsedMinutes),
-                     elapsedMinutes == 1ULL ? "" : "s");
-          }
-          else if (elapsedSeconds < 70ULL * 60ULL * 60ULL)
-          {
-            const uint64_t elapsedHours = elapsedSeconds / (60ULL * 60ULL);
-            snprintf(elapsedTime, sizeof(elapsedTime), "%llu heure%s",
-                     static_cast<unsigned long long>(elapsedHours),
-                     elapsedHours == 1ULL ? "" : "s");
+            snprintf(elapsedTime, sizeof(elapsedTime), "inconnue");
           }
           else
           {
-            const uint64_t elapsedDays = elapsedSeconds / (24ULL * 60ULL * 60ULL);
-            snprintf(elapsedTime, sizeof(elapsedTime), "%llu jour%s",
-                     static_cast<unsigned long long>(elapsedDays),
-                     elapsedDays == 1ULL ? "" : "s");
+            const uint64_t elapsedSeconds =
+                timestamp32_now - Node[i].dernier_timestamp_reçu;
+            if (elapsedSeconds < 150ULL)
+            {
+              snprintf(elapsedTime, sizeof(elapsedTime), "%llu seconde%s",
+                       static_cast<unsigned long long>(elapsedSeconds),
+                       elapsedSeconds == 1ULL ? "" : "s");
+            }
+            else if (elapsedSeconds < 150ULL * 60ULL)
+            {
+              const uint64_t elapsedMinutes = elapsedSeconds / 60ULL;
+              snprintf(elapsedTime, sizeof(elapsedTime), "%llu minute%s",
+                       static_cast<unsigned long long>(elapsedMinutes),
+                       elapsedMinutes == 1ULL ? "" : "s");
+            }
+            else if (elapsedSeconds < 70ULL * 60ULL * 60ULL)
+            {
+              const uint64_t elapsedHours = elapsedSeconds / (60ULL * 60ULL);
+              snprintf(elapsedTime, sizeof(elapsedTime), "%llu heure%s",
+                       static_cast<unsigned long long>(elapsedHours),
+                       elapsedHours == 1ULL ? "" : "s");
+            }
+            else
+            {
+              const uint64_t elapsedDays =
+                  elapsedSeconds / (24ULL * 60ULL * 60ULL);
+              snprintf(elapsedTime, sizeof(elapsedTime), "%llu jour%s",
+                       static_cast<unsigned long long>(elapsedDays),
+                       elapsedDays == 1ULL ? "" : "s");
+            }
           }
 
           const uint8_t sendResult = reponse_mess_ASC(
@@ -6663,8 +6755,102 @@ int readLastLogsG(int nombre)
 }
 #endif  // fin PARTITION_G
 
+static void savePreviousFunctionDuration()
+{
+  if ((init_time != 3) && (init_time != 4))
+    return;
+
+  portENTER_CRITICAL(&previousFunctionDurationMux);
+  if (previousFunctionDurationSaved || previousFunctionDurationInProgress)
+  {
+    portEXIT_CRITICAL(&previousFunctionDurationMux);
+    return;
+  }
+  previousFunctionDurationInProgress = true;
+  portEXIT_CRITICAL(&previousFunctionDurationMux);
+
+  auto releaseAttempt = []() {
+    portENTER_CRITICAL(&previousFunctionDurationMux);
+    previousFunctionDurationInProgress = false;
+    portEXIT_CRITICAL(&previousFunctionDurationMux);
+  };
+
+  struct tm currentTime = {};
+  if (!getLocalTime(&currentTime, 1000))
+  {
+    releaseAttempt();
+    return;
+  }
+
+  const time_t currentSeconds = mktime(&currentTime);
+  if (currentSeconds <= 0)
+  {
+    releaseAttempt();
+    return;
+  }
+
+  const uint64_t currentMinutes64 =
+      static_cast<uint64_t>(currentSeconds) / 60ULL;
+  if (currentMinutes64 > UINT32_MAX)
+  {
+    Serial.println("[RESET] Heure courante hors plage NVS; calcul reporte");
+    releaseAttempt();
+    return;
+  }
+
+  const uint32_t currentMinutes = static_cast<uint32_t>(currentMinutes64);
+  const uint32_t previousReset = preferences_nvs.getUInt("time_reset0", 0);
+  const bool clockMovedBack =
+      (previousReset != 0) && (currentMinutes < previousReset);
+  if (clockMovedBack)
+    Serial.println("[RESET] Heure courante anterieure au timestamp NVS; duree mise a zero");
+
+  const uint32_t elapsedMinutes =
+      (previousReset == 0 || clockMovedBack)
+          ? 0
+          : currentMinutes - previousReset;
+  duree_prec_fct =
+      (elapsedMinutes > 0x7FFFFFFFUL)
+          ? 0x7FFFFFFF
+          : static_cast<int32_t>(elapsedMinutes);
+
+  if (duree_prec_fct < 60)
+    snprintf(duree_RESET, sizeof(duree_RESET), "%ld min",
+             static_cast<long>(duree_prec_fct));
+  else if (duree_prec_fct < 60 * 24)
+  {
+    const int32_t heures = duree_prec_fct / 60;
+    snprintf(duree_RESET, sizeof(duree_RESET), "%ld heure%s",
+             static_cast<long>(heures), heures == 1 ? "" : "s");
+  }
+  else
+  {
+    const int32_t jours = duree_prec_fct / (60 * 24);
+    snprintf(duree_RESET, sizeof(duree_RESET), "%ld jour%s",
+             static_cast<long>(jours), jours == 1 ? "" : "s");
+  }
+
+  if (preferences_nvs.putUInt("time_reset0", currentMinutes) == 0)
+  {
+    Serial.println("[RESET] Echec sauvegarde NVS de time_reset0");
+    releaseAttempt();
+    return;
+  }
+
+  time_reset0 = currentMinutes;
+  Serial.printf("Duree_precedent_fct:%ld min\n\r",
+                static_cast<long>(duree_prec_fct));
+  portENTER_CRITICAL(&previousFunctionDurationMux);
+  previousFunctionDurationSaved = true;
+  previousFunctionDurationInProgress = false;
+  portEXIT_CRITICAL(&previousFunctionDurationMux);
+}
+
+// lancé tout de suite après l'activation du reseau, 
+// puis en cas d'échec au bout de 10s et toutes les 5 minutes (5 fois)
 void init_time_ps()
 {
+  savePreviousFunctionDuration();
   if (init_time == 3 || init_time == 4)
     return;
 
@@ -6701,24 +6887,16 @@ void init_time_ps()
     if (log_detail>=2) Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
     if (init_time != 4) init_time = 3;
     //delay(2000 + random(1, 1001) );
-    writeLog('S', 1, init_time, 0, "Ini-heur");
+    #ifdef SDCARD
+      write_log_SD("Init heure : %i", init_time);
+    #else
+      writeLog('S', 1, init_time, 0, "Ini-heur");
+    #endif
     delay(1000);
 
     periode_lecture_heure = 30;  // 30 secondes
 
-    // sauvegarde en NVS
-    time_t sec = mktime(&timeinfo);  // nb de secondes
-    time_reset0 = preferences_nvs.getUInt("time_reset0", 0);
-    int32_t duree_reset;                  // duree du precedent fct, en minutes
-    duree_reset = sec / 60 - time_reset0;  // calcul duree fonctionnement précédent, en minutes
-    if (duree_reset<0) duree_reset=0;
-    int min = duree_reset % 60;            //
-    int hour = (duree_reset / 60) % 24;
-    int day = (duree_reset / 60 / 24);
-    snprintf(duree_RESET, sizeof(duree_RESET), "%d jours %d heures %d min", day, hour, min);
-
-    Serial.printf("Precedent reset(en min):%lu\n\r", (uint32_t)duree_reset);
-    preferences_nvs.putUInt("time_reset0", sec / 60);
+    savePreviousFunctionDuration();
   }
 }
 
@@ -7059,6 +7237,18 @@ server.on("/verif", HTTP_GET, [](AsyncWebServerRequest *request){
       if (log_detail >=3) Serial.printf("Activité /get détectée : prolongation du delai de %is.\n\r", prolong_veille);
     #endif
 
+    // Vérification origine
+    IPAddress clientIP = request->client()->remoteIP();
+    if (clientIP[0] == 192 && clientIP[1] == 168 && clientIP[3] != 1)
+    {
+        #ifndef Sans_securite
+          xTimerStop(xTimer_Securite,100);
+          xTimerChangePeriod(xTimer_Securite,(uint32_t)2*60*(1000/portTICK_PERIOD_MS),100);
+          xTimerStart(xTimer_Securite,100);
+        #endif
+        cpt_securite = 1;
+    }
+
     if ((request->hasParam("type")) && (request->hasParam("reg")))
     {
       type = request->getParam("type")->value().toInt();
@@ -7378,12 +7568,18 @@ int myLogPrinter(const char *fmt, va_list args) {
   Serial.print("LOG ");
   Serial.print(buffer);  // Affiche toujours sur port série
 
-  // Enregistre aussi dans le système de logs custom
-  char logBuffer[9]; // 8 caractères + '\0'
-  strncpy(logBuffer, buffer, 8);
-  logBuffer[8] = '\0';  // Toujours terminer par un nul
+  char logBuffer[40]; // 39 caractères + '\0'
+  strncpy(logBuffer, buffer, 39);
+  logBuffer[39] = '\0';  // Toujours terminer par un nul
 
-  writeLog('E', 0, 0, 0, logBuffer);
+  #ifdef SDCARD
+    write_log_SD("Log esp_log_set_vprintf : %s", logBuffer);
+  #else  
+  // Enregistre aussi dans le système de logs custom
+  // limité à 8
+  logBuffer[8] = '\0';  // Toujours terminer par un nul
+    writeLog('E', 0, 0, 0, logBuffer);
+  #endif
 
   return strlen(buffer);  // Retour attendu
 }
@@ -8239,7 +8435,13 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
       uint8_t node;
       if (ident_node(espRecv.msg.emetteur, &node) == 0)
       {
-        Node[node].dernier_timestamp_reçu = Tick_6s;
+        const time_t timestamp_now = time(nullptr);
+        if (init_time != 0 && timestamp_now > 0 &&
+            static_cast<uint64_t>(timestamp_now) <= UINT32_MAX)
+          Node[node].dernier_timestamp_reçu =
+              static_cast<uint32_t>(timestamp_now);
+        else
+          Serial.println("[ACK] Heure systeme invalide pour le node");
         if (espRecv.msg.code2 == 1)
         {
           if (log_detail>=2) Serial.println("Le node distant a des messages en attente a envoyer");
@@ -8667,3 +8869,168 @@ bool sendMsgToTelegram(const char *message)
 }
 
 #endif // TELEGRAM
+
+
+bool write_log_SD(const char *format, ...)
+{
+  #ifdef SDCARD
+    char date[20];
+    time_t maintenant = time(NULL);
+    struct tm date_locale;
+
+    if (init_time == 0 || maintenant == (time_t)-1 ||
+        localtime_r(&maintenant, &date_locale) == NULL ||
+        date_locale.tm_mon < 0 || date_locale.tm_mon > 11 ||
+        snprintf(date, sizeof(date), "%02d-%s-%02d %02d:%02d:%02d ",
+                date_locale.tm_mday, LOG_MONTHS[date_locale.tm_mon],
+                (date_locale.tm_year + 1900) % 100, date_locale.tm_hour,
+                date_locale.tm_min, date_locale.tm_sec) != 19)
+    {
+      snprintf(date, sizeof(date), "00-UNK-00 00:00:00 ");
+      Serial.println("[LOG SD] Heure non initialisee");
+    }
+
+    if (format == NULL)
+    {
+      Serial.println("[LOG SD] Format invalide");
+      return false;
+    }
+
+    va_list args;
+    va_start(args, format);
+    va_list copie;
+    va_copy(copie, args);
+    int longueur_texte = vsnprintf(NULL, 0, format, copie);
+    va_end(copie);
+    if (longueur_texte < 0)
+    {
+      va_end(args);
+      Serial.println("[LOG SD] Erreur de formatage");
+      return false;
+    }
+
+    const size_t longueur_date = 19;
+    size_t taille = longueur_date + (size_t)longueur_texte + 2;
+    char *ligne = (char *)malloc(taille);
+    if (ligne == NULL)
+    {
+      va_end(args);
+      Serial.println("[LOG SD] Memoire insuffisante");
+      return false;
+    }
+
+    memcpy(ligne, date, longueur_date);
+    int resultat = vsnprintf(ligne + longueur_date, (size_t)longueur_texte + 1,
+                            format, args);
+    va_end(args);
+    if (resultat != longueur_texte)
+    {
+      free(ligne);
+      Serial.println("[LOG SD] Erreur de formatage");
+      return false;
+    }
+
+    for (size_t i = longueur_date; i < longueur_date + (size_t)longueur_texte; ++i)
+      if (ligne[i] == '\0' || ligne[i] == '\r' || ligne[i] == '\n')
+        ligne[i] = ' ';
+    ligne[taille - 2] = '\n';
+    ligne[taille - 1] = '\0';
+
+    bool succes =
+        appendFile(SD_MMC, "/log.txt", (const uint8_t *)ligne, taille - 1) == 0;
+    free(ligne);
+  #endif
+  return succes;
+}
+
+bool write_capt_SD(uint8_t emetteur, const char *format, ...)
+{
+  if (!isalnum((unsigned char)emetteur))
+  {
+    Serial.printf("[CAPTEUR SD] Adresse invalide: %u\n\r", emetteur);
+    return false;
+  }
+
+  time_t maintenant = time(nullptr);
+  if (init_time == 0 || maintenant <= 0 ||
+      (uint64_t)maintenant > UINT32_MAX)
+  {
+    Serial.println("[CAPTEUR SD] Heure systeme invalide");
+    return false;
+  }
+
+  if (format == nullptr)
+  {
+    Serial.println("[CAPTEUR SD] Format invalide");
+    return false;
+  }
+
+  va_list args;
+  va_start(args, format);
+  va_list copie;
+  va_copy(copie, args);
+  int longueur_donnees = vsnprintf(nullptr, 0, format, copie);
+  va_end(copie);
+  if (longueur_donnees < 0)
+  {
+    va_end(args);
+    Serial.println("[CAPTEUR SD] Erreur de formatage");
+    return false;
+  }
+
+  char timestamp[11];
+  int longueur_timestamp =
+      snprintf(timestamp, sizeof(timestamp), "%lu",
+               (unsigned long)(uint32_t)maintenant);
+  if (longueur_timestamp <= 0 ||
+      (size_t)longueur_timestamp >= sizeof(timestamp))
+  {
+    va_end(args);
+    Serial.println("[CAPTEUR SD] Erreur de formatage du timestamp");
+    return false;
+  }
+
+  const size_t longueur_prefixe = (size_t)longueur_timestamp + 1;
+  const size_t longueur_ligne = longueur_prefixe + (size_t)longueur_donnees;
+  char *ligne = (char *)malloc(longueur_ligne + 2);
+  if (ligne == nullptr)
+  {
+    va_end(args);
+    Serial.println("[CAPTEUR SD] Memoire insuffisante");
+    return false;
+  }
+
+  memcpy(ligne, timestamp, (size_t)longueur_timestamp);
+  ligne[longueur_timestamp] = ',';
+  int resultat = vsnprintf(ligne + longueur_prefixe,
+                           (size_t)longueur_donnees + 1, format, args);
+  va_end(args);
+  if (resultat != longueur_donnees)
+  {
+    free(ligne);
+    Serial.println("[CAPTEUR SD] Erreur de formatage");
+    return false;
+  }
+
+  for (size_t i = longueur_prefixe; i < longueur_ligne; ++i)
+    if (ligne[i] == '\0' || ligne[i] == '\r' || ligne[i] == '\n')
+      ligne[i] = ' ';
+  ligne[longueur_ligne] = '\n';
+  ligne[longueur_ligne + 1] = '\0';
+
+  char chemin[32];
+  int longueur_chemin =
+      snprintf(chemin, sizeof(chemin), "/Capteurs/Capteur_%c", emetteur);
+  if (longueur_chemin < 0 ||
+      (size_t)longueur_chemin >= sizeof(chemin))
+  {
+    free(ligne);
+    Serial.println("[CAPTEUR SD] Chemin invalide");
+    return false;
+  }
+
+  bool succes = appendFile(SD_MMC, chemin, (const uint8_t *)ligne,
+                           longueur_ligne + 1) == 0;
+  free(ligne);
+  return succes;
+}
