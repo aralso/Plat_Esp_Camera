@@ -46,7 +46,7 @@ static const uint32_t kLocalAckTimeoutMs = 1000;
 #endif
 static const uint32_t kMaxFileSize = 65535UL * kChunkSize;
 static const uint8_t kMaxBasename = 63;
-static const char kDestination = 'B';
+static const char kDestination = Add_ESP32_Gateway;
 
 // ACK applicatif renvoye par le correspondant, avec le numero de sequence.
 struct TransferAck {

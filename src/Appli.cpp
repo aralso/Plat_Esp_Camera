@@ -59,36 +59,46 @@ extern AsyncWebServer server;
 extern WiFiClient client;
 extern Preferences preferences_nvs;  // Déclaration externe
 
+/* Topologie des Nodes :
+  B:Gateway ESP32
+  A:Gateway STM32
+  C-H : Camera ESP32+STM32
+  I-Y : Noeuds STM32 isolés
+  a-h : Noeuds ESP32 isolés (a-c:par http  d-h:par esp-now)
+  w-z : destinations locales
+*/ 
 #ifdef END_NODE  // table de routage
   #ifdef ESP32_ATTACHED_TO_STM32   
-  const UartRouteEntry uartRouteTable[] = {
-    { UART_ADDRESS_STM32, UART_ADDRESS_STM32, UART_ROUTE_STM32 },
-    { UART_ADDRESS_DEBUG, UART_ADDRESS_DEBUG, UART_ROUTE_DEBUG },
-    { 'A', 'Z', UART_ROUTE_STM32 },
-    { 'a', 'z', UART_ROUTE_STM32 },
-    { '3', '3', HTTP_ROUTE},
-    { '4', '4', ESPNOW_ROUTE}
-  };
-  #else  // End Node independant
-  const UartRouteEntry uartRouteTable[] = {  // Uart1-Debug : 1, Z   ESP:0,D,  Uart2-stm:A-z
-    { 'A', 'Y', UART_ROUTE_STM32 },
-    { '2', '2', UART_ROUTE_STM32 },
-    { '1', '1', UART_ROUTE_DEBUG },
-    { 'Z', 'Z', UART_ROUTE_DEBUG },
-    { '3', '3', HTTP_ROUTE},
-    { '4', '4', ESPNOW_ROUTE}
-  };
+    const UartRouteEntry uartRouteTable[] = {
+      { UART_ADDRESS_STM32, UART_ADDRESS_STM32, UART_ROUTE_STM32 },
+      { UART_ADDRESS_DEBUG, UART_ADDRESS_DEBUG, UART_ROUTE_DEBUG },
+      { 'A', 'Z', UART_ROUTE_STM32 },
+      { 'a', 'z', UART_ROUTE_STM32 },
+      { '3', '3', HTTP_ROUTE},
+      { '4', '4', ESPNOW_ROUTE}
+    };
+  #else  // End Node ESP32 independant - comm par esp-now : d->h
+    const UartRouteEntry uartRouteTable[] = {  // Uart1-Debug : 1, Z   ESP:0,D,  Uart2-stm:A-z
+      { 'A', 'Y', ESPNOW_ROUTE },
+      { '2', '2', UART_ROUTE_STM32 },
+      { '1', '1', UART_ROUTE_DEBUG },
+      { 'Z', 'Z', UART_ROUTE_DEBUG },
+      { '3', '3', HTTP_ROUTE},
+      { '4', '4', ESPNOW_ROUTE}
+    };
   #endif
 #else  // Gateway
   const UartRouteEntry uartRouteTable[] = {  // ESP:0,B   Serial-UartUSB-Debug : 1, x    Serial1-Uart0-stm:A-v
     { '1', '1', UART_ROUTE_STM32 },
     { '2', '2', UART_ROUTE_DEBUG },
     { 'x', 'x', UART_ROUTE_DEBUG },
-    { 'A', 'v', UART_ROUTE_STM32 },
+    { 'A', 'Y', UART_ROUTE_STM32 },
     { 'y', 'z', UART_ROUTE_STM32 },
     { 'w', 'w', HTTP_ROUTE},
     { '3', '3', HTTP_ROUTE},
-    { '4', '4', ESPNOW_ROUTE}
+    { '4', '4', ESPNOW_ROUTE},
+    { 'a', 'c', HTTP_ROUTE},
+    { 'd', 'h', ESPNOW_ROUTE}
   };
 #endif
 
@@ -649,6 +659,24 @@ void setup_1()
 void setup_2()
 {
 
+  #if defined(END_NODE) && !defined(ESP32_ATTACHED_TO_STM32)
+
+    // creation du node gateway
+    Node[0].Add_node = Add_ESP32_Gateway;
+    Node[0].Nstatut = 3;  // tout le temps actif
+    Node[0].actif = 2;
+    if (mac_gw[0] || mac_gw[1] || mac_gw[2] ||
+        mac_gw[3] || mac_gw[4] || mac_gw[5])
+    {
+      memcpy(Node[0].mac_node, mac_gw, sizeof(Node[0].mac_node));
+    }
+    if (log_detail >= 2)
+    {
+        Serial.printf("[ESP-NOW] Node B initialise, MAC %02X:%02X:%02X:%02X:%02X:%02X\n\r",
+               mac_gw[0], mac_gw[1], mac_gw[2], mac_gw[3], mac_gw[4], mac_gw[5]);
+    }
+  #endif
+
   // lecture des données sauvegardées dans la partition log_flashG
   #ifdef PARTITION_G
   readLastLogsG(99);
@@ -672,10 +700,6 @@ void setup_2()
     // esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     // esp_wifi_set_promiscuous(false);
 
-    if (esp_now_init() != ESP_OK) {
-      Serial.println("Erreur initialisation ESP-NOW");
-      return;
-    }
     //if ((mode_reseau==13) )
     //else
     //  Serial.println(WiFi.softAPmacAddress());
@@ -704,29 +728,40 @@ void appli_event_on(systeme_eve_t evt)
 {
   if (evt.data ==0)  // BTN0
   {
-    // Action à effectuer lorsque BTN0 est activé
-    if (photo_video_en_cours==0)
-    {
-      code_nb_images = eval_action_batt_frequence();
-      if (log_detail>=3) Serial.printf("BTN0:code_nb_images: %i  battery_level: %i  cpt_detection_PIR_fenetre: %i\n\r", code_nb_images, battery_level, cpt_detection_PIR_fenetre);
-
-      if ((code_nb_images>=1) && (code_nb_images<10))
+    #ifdef CAMERA
+      // Action à effectuer lorsque BTN0 est activé
+      if (photo_video_en_cours==0)
       {
-        if (code_nb_images==1)
-          systeme_eve_t evt = { EVENT_PRISE_PHOTO, 0 };
-        else
-          systeme_eve_t evt = { EVENT_PRISE_VIDEO, 0 };
+        code_nb_images = eval_action_batt_frequence();
+        if (log_detail>=3) Serial.printf("BTN0:code_nb_images: %i  battery_level: %i  cpt_detection_PIR_fenetre: %i\n\r", code_nb_images, battery_level, cpt_detection_PIR_fenetre);
 
-        photo_video_en_cours=3;
-        BaseType_t xres = xQueueSend(eventQueue, &evt, (TickType_t)(10 / portTICK_PERIOD_MS));
-        if (xres != pdTRUE)
+        if ((code_nb_images>=1) && (code_nb_images<10))
         {
-          if (erreur_queue<5) num_err_queue[erreur_queue]=8;
-          erreur_queue++;
-        }
+          if (code_nb_images==1)
+            systeme_eve_t evt = { EVENT_PRISE_PHOTO, 0 };
+          else
+            systeme_eve_t evt = { EVENT_PRISE_VIDEO, 0 };
 
+          photo_video_en_cours=3;
+          BaseType_t xres = xQueueSend(eventQueue, &evt, (TickType_t)(10 / portTICK_PERIOD_MS));
+          if (xres != pdTRUE)
+          {
+            if (erreur_queue<5) num_err_queue[erreur_queue]=8;
+            erreur_queue++;
+          }
+
+        }
       }
-    }
+    #else  // pas de camera => envoi simple d'un message de detection : WDEPMCxxxx
+        const time_t timestamp = time(nullptr);
+        uint8_t messag[] = "BxWDEP00xxxx";
+        messag[5] = 1;  // nb de détection : 1
+        messag[1] = 10;
+        const uint32_t time32 = static_cast<uint32_t>(timestamp);
+        memcpy(&messag[8], &time32, sizeof(time32));
+        envoie_mess_bin(messag);
+
+    #endif
   }
 }
 
@@ -1530,33 +1565,34 @@ void enreg_24h( uint8_t veille)
     writeLogG('G', tempI, HA, Hum); // Enregistrment en Flash des 3 valeurs du graphique
   #endif
 
-  // Tick, Temp, Hum, Vbatt
-  if (action_envoi && esp_now_actif)
-  {
-    Message_Struct message;
+  #ifdef ESP_NOW
+    // Tick, Temp, Hum, Vbatt
+    if (action_envoi && esp_now_actif)
+    {
+      /*Message_Struct message;
 
-    message.destinataire = SERVER_ADD | 0x80;  // 0x80 = message hexa
-    message.emetteur = My_Address;
-    message.statut = 0b01;  // mode veille
-    if (My_statut == 3)  message.statut = 0b11; // mode actif
-    message.statut &= 0b10111;  // Ack demandé bit3=0;
-    num_sequentiel++;
-    message.num_seq = num_sequentiel;
-    message.code = 'C';
-    message.code2 = 'J';
+      message.destinataire = SERVER_ADD | 0x80;  // 0x80 = message hexa
+      message.emetteur = My_Address;
+      message.statut = 0b01;  // mode veille
+      if (My_statut == 3)  message.statut = 0b11; // mode actif
+      message.statut &= 0b10111;  // Ack demandé bit3=0;
+      num_sequentiel++;
+      message.num_seq = num_sequentiel;
+      message.code = 'C';
+      message.code2 = 'J';
 
-    uint8_t pos = 0;
-    message.payload[pos++] = (uint8_t) Tick_6s;
-    message.payload[pos++] = (uint8_t) (Tick_6s >> 8);
-    message.payload[pos++] = Tick_6s >> 16;
-    payloadWrite(message.payload, pos, tempI);
-    payloadWrite(message.payload, pos, Hum);
-    payloadWrite(message.payload, pos, (uint16_t)(vbatt*100));
-    message.longueur = 4 + pos;
+      uint8_t pos = 0;
+      message.payload[pos++] = (uint8_t) Tick_6s;
+      message.payload[pos++] = (uint8_t) (Tick_6s >> 8);
+      message.payload[pos++] = Tick_6s >> 16;
+      payloadWrite(message.payload, pos, tempI);
+      payloadWrite(message.payload, pos, Hum);
+      payloadWrite(message.payload, pos, (uint16_t)(vbatt*100));
+      message.longueur = 4 + pos;
 
-    uint8_t result = envoi_data(message, 0);  // envoi chaque 24h des valeurs à la gateway
-
-  }
+      uint8_t result = envoi_data(message, 0);  // envoi chaque 24h des valeurs à la gateway*/
+    }
+  #endif
 }
 
 void event_cycle()  // toutes les 10 minutes  (Power on, Timer on, inconnu)
@@ -1965,7 +2001,7 @@ uint8_t requete_Set_String_appli(int param, const char *texte)
       }
       else
       {
-        preferences_nvs.putString("MacC", texte);
+        preferences_nvs.putString("MacGW", texte);
         res = 0;
       }
     }
@@ -2397,9 +2433,9 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
 {
   uint8_t emetteur = message_in[1] & 0x7F;
 
+
+
   #ifndef END_NODE
-
-
       //   --------  BBBBBBBBBBB   ------------------
 
       if ((longueur_m == 12) && (message_in[2] == 'B') && (message_in[3] == 'O')   // BOOecctdb
@@ -2442,8 +2478,23 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
                       batterie, derive_tps, derive_classeB);
 
     }
+  #endif
 
-      // --------- TTTTTTTTTTTT  ----------------  Test
+    // --------- TTTTTTTTTTTT  ----------------  Test
+
+    if (log_detail>=2) Serial.printf("lg lg_m:%i\n\r");
+    if ((longueur_m == 6) && (message_in[2] == 'T') &&    // T6A
+      (message_in[3] == '6') && (message_in[4] == 'A'))   
+    {
+        Serial.println("T6A");
+        const time_t timestamp = time(nullptr);
+        uint8_t messag[] = "BxWDEP00xxxx";
+        messag[5] = 1;  // nb de détection : 1
+        messag[1] = 10;
+        const uint32_t time32 = static_cast<uint32_t>(timestamp);
+        memcpy(&messag[8], &time32, sizeof(time32));
+        envoie_mess_bin(messag);
+    }
 
     if ((longueur_m == 6) && (message_in[2] == 'T') &&    // T7x
       (message_in[3] == '7') )   // T7x
@@ -2509,11 +2560,13 @@ void traitement_rx_appli(uint8_t* message_in, uint8_t longueur_m)
       uint8_t messag[] = "xlAAAx";
       messag[5] = message_in[4];
       messag[1] = 4;
+      param_tx = 0;  // 0 = pas d'ack
 			envoie_mess_bin(messag);
     }
 
     // --------- WWWWWWWWWWWWWWWWw  ----------------  Webcam
-
+  #ifndef END_NODE
+  
     if ((longueur_m == 7) && (message_in[2] == 'W') &&      // WLCA: recharge carte_capteurs
         (message_in[3] == 'L') && (message_in[4] == 'C') &&
         (message_in[5] == 'A'))
@@ -2932,12 +2985,12 @@ float readBatteryVoltage() {
 
 
 void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
-  Message_Struct &msg = recv.msg;
+  St_Message_t &msg = recv.msg;
   int len = recv.len;
   uint8_t *src_addr = recv.src_addr;
 
   // 🔍 DIAGNOSTIC: Afficher infos de réception
-  if (log_detail >=1)  Serial.println("\n📥 ========== RECEPTION ESP-NOW ==========");
+  if (log_detail >=1)  Serial.println("\n========== RECEPTION ESP-NOW ==========");
   if (log_detail>=3)
   {
     Serial.printf("   Adresse MAC source: ");
@@ -2955,10 +3008,10 @@ void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
   if (log_detail>=4) Serial.printf("   Canal WiFi actuel: %d\n\r", current_channel);
   if (log_detail>=3)Serial.printf("   Taille recue: %d octets\n\r", len);
 
-  if ((len < 7) || (len > sizeof(Message_Struct)) ||
-      ((msg.destinataire & 0x80) == 0) ||
-      (msg.longueur < 4) || (msg.longueur > MAX_PAYLOAD + 4) ||
-      (len != static_cast<int>(msg.longueur) + 3)) {
+  if ((len < 5) || (len > sizeof(St_Message_t)) ||
+     (msg.longueur < 4) || (msg.longueur > MAX_PAYLOAD + 4) ||
+      (len != static_cast<int>(msg.longueur))) 
+  {
     Serial.println("[ESP-NOW RX] Message_Struct invalide");
     return;
   }
@@ -2966,16 +3019,49 @@ void traitement_espnow_recv(EspNowRecvMsg_t &recv) {
   if (log_detail>=1)
   {
     Serial.printf("   Donnees recues: ");
-    for (uint8_t i = 0; i < len; i++) Serial.printf("%02X ", ((uint8_t*)&msg)[i]);
+    for (uint8_t i = 0; i < len; i++) Serial.printf("%02X ", ((uint8_t*)&msg.msg)[i]);
     Serial.println();
   }
 
-  St_Message_t protocolMessage = {};
-  // Message_Struct et le debut de St_Message_t.msg ont le meme ordre d'octets.
-  memcpy(protocolMessage.msg, &msg, len);
-  protocolMessage.longueur = len + 1;
-  protocolMessage.interface = ESPNOW_ROUTE;
-  traitement_rx(protocolMessage);
+  const uint8_t emetteur = static_cast<uint8_t>(msg.msg[1]) & 0x7F;
+  uint8_t node = 0;
+  uint8_t res = conversion_node(emetteur, &node);
+  if (res != 1)
+  {
+    if (res) // 2 : node créé : ajout adresse mac
+    {
+      memcpy(Node[node].mac_node, src_addr, sizeof(Node[node].mac_node));
+      if (log_detail >= 2)
+        Serial.printf("[ESP-NOW RX] MAC memorisee pour node %c\n\r", emetteur);
+    }
+    else
+    {
+      // 0 node trouvé : vérification que c'est la même adresse mac
+      bool macConnue = false;
+      for (uint8_t i = 0; i < sizeof(Node[node].mac_node); ++i)
+      {
+        if (Node[node].mac_node[i] != 0)
+        {
+          macConnue = true;
+          break;
+        }
+      }
+
+      if (!macConnue)
+      {
+        memcpy(Node[node].mac_node, src_addr, sizeof(Node[node].mac_node));
+        if (log_detail >= 2)
+          Serial.printf("[ESP-NOW RX] MAC memorisee ok pour node %c\n\r", emetteur);
+      }
+      else if (memcmp(Node[node].mac_node, src_addr, sizeof(Node[node].mac_node)) != 0)
+      {
+        Serial.printf("[ESP-NOW RX] MAC differente node %c => remplacement \n\r", emetteur);
+        memcpy(Node[node].mac_node, src_addr, sizeof(Node[node].mac_node));
+      }
+    }
+
+    traitement_rx(msg);
+  }
 }
 
 uint8_t enreg_valeur()
@@ -3001,7 +3087,7 @@ uint8_t enreg_valeur()
   if (envoi)
   {
     //Serial.printf("Envoi BBB %d valeurs Temp-HR-Ecart\n\r", cpt_nb_val);
-    Message_Struct message;
+    /*Message_Struct message;
 
     message.destinataire = SERVER_ADD | 0x80;  // 0x80 = message hexa
     message.emetteur = My_Address;
@@ -3049,7 +3135,7 @@ uint8_t enreg_valeur()
         envoi_6s_prec = Tick_6s;  // mettre à jour le temps du dernier envoi
         return 1;
     }
-    return 0;
+    return 0;*/
   }
   return 0;
 }
@@ -3058,7 +3144,7 @@ uint8_t envoi_valeur_instant(float Tint, float Humid, float HA, float vbatt)
 {
   if (!esp_now_actif) return 0;
 
-  Message_Struct message;
+  /*Message_Struct message;
 
   message.destinataire = SERVER_ADD | 0x80;  // 0x80 = message hexa
   message.emetteur = My_Address;
@@ -3080,8 +3166,8 @@ uint8_t envoi_valeur_instant(float Tint, float Humid, float HA, float vbatt)
 
   if (log_detail>=4) Serial.printf("Message statut avant envoi: %u\n\r", message.statut);
 
-  uint8_t result = envoi_data(message, 0);   // envoi valeurs instantanées à la gateway
-  return result;
+  uint8_t result = envoi_data(message, 0);   // envoi valeurs instantanées à la gateway*/
+  return 0;
 }
 
 

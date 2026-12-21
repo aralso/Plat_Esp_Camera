@@ -201,10 +201,10 @@ void OnDataSent(const uint8_t* mac_addr, esp_now_send_status_t status);
 #endif
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len);
 
-uint8_t envoi_data(Message_Struct mess_esp, uint8_t node);
+uint8_t envoi_data(St_Message_t mess_esp, uint8_t node);
 uint8_t envoi_mess_esp(const char *data);
 uint8_t envoi_mess_esp(const char *data, uint8_t emitter);
-uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, Message_Struct *message);
+uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, St_Message_t *message);
 uint8_t traitement_queue_data_gateway(uint8_t mise_veille, uint8_t node);
 uint8_t ident_node(uint8_t emetteur, uint8_t *node);
 void vTimerGatewayQueueCallback(TimerHandle_t xTimer);
@@ -239,6 +239,8 @@ volatile int ackChannel = -1;       // canal où ça a marché
 RTC_NOINIT_ATTR uint8_t num_sequentiel;  // pour Ack
 int8_t last_rssi;
 uint8_t esp_initialise=0;  // flag pour indiquer si ESP-NOW a été initialisé
+
+uint8_t param_tx; // parametre d'ack pour communication esp_now : 0:non 1:oui
 
 #ifdef MODE_Wifi
   #include <AsyncTCP.h>
@@ -419,14 +421,14 @@ static uint8_t node_buffer_read(uint8_t node, size_t offset)
   return Node[node].queue_tx[(Node[node].head + offset) % NB_OCTETS_NODE_TX];
 }
 
-static void node_buffer_read_message(uint8_t node, Message_Struct *message,
+static void node_buffer_read_message(uint8_t node, char *message,
                                      uint8_t messageSize)
 {
   for (uint8_t i = 0; i < messageSize; ++i)
     reinterpret_cast<uint8_t *>(message)[i] = node_buffer_read(node, i + 1);
 }
 
-static void node_buffer_write_message(uint8_t node, const Message_Struct *message,
+static void node_buffer_write_message(uint8_t node, const char *message,
                                       uint8_t messageSize)
 {
   if (log_detail>=4) Serial.printf("tail avant: %d\n\r", Node[node].tail);
@@ -1778,7 +1780,7 @@ uint8_t nvs_read(Param &p);
 
 uint8_t verif_read(Param &p)
 {
-  if (!p.rtc_vali)
+  if (!p.rtc_retained)
     return nvs_read(p);
 
   switch (p.type) {
@@ -1840,7 +1842,7 @@ uint8_t verif_read(Param &p)
 uint8_t nvs_read(Param &p) {
 
   // Keep RTC-retained values only when the RTC state is valid.
-  if (p.rtc_vali && rtc_valid) {
+  if (p.rtc_retained && rtc_valid) {
     if (p.key && p.key[0] != '\0') Serial.printf("parametre %s : rtc_valid -> skip NVS read\n\r", p.key);
     else Serial.printf("parametre (no-key) : rtc_valid -> skip NVS read\n\r");
     return 0; // nothing to read from NVS for RTC-backed parameters
@@ -2043,8 +2045,10 @@ static uint8_t parametre_ecrire(uint8_t id, const char *value)
   if (valueLength > PARAM_VALUE_MAX)
     return 1;
 
-  const bool persist = !parameter->rtc_vali && (parameter->key != nullptr) &&
-                       (parameter->key[0] != '\0');
+  if (parameter->persist_nvs &&
+      ((parameter->key == nullptr) || (parameter->key[0] == '\0')))
+    return 1;
+  const bool persist = parameter->persist_nvs;
   switch (parameter->type)
   {
     case U8:
@@ -2967,7 +2971,20 @@ static void initializeNetworkAndServices()
   #endif
 
   if (log_detail>=4) printMemoryStatus();
+
   setup_2();
+
+  // initialisation esp_now
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Erreur initialisation ESP-NOW");
+  }
+  else  // Esp_now ok
+  {
+    esp_now_register_send_cb(OnDataSent);
+    esp_now_register_recv_cb(OnDataRecv);
+    esp_initialise = true;
+  }
+
   if (log_detail>=2) Serial.printf("milli M: %lu\n\r", millis());
 
   #ifdef OTA
@@ -3760,7 +3777,7 @@ uint8_t envoi_mess_esp(const char *data)
 uint8_t envoi_mess_esp(const char *data, uint8_t emitter)
 {
 
-  if (data == nullptr) return 1;   // pas de message
+/*  if (data == nullptr) return 1;   // pas de message
 
   size_t textLength = strlen(data);
   if (textLength >= MAX_PAYLOAD+3 || textLength < 3) return 1;  // message  trop court
@@ -3799,7 +3816,8 @@ uint8_t envoi_mess_esp(const char *data, uint8_t emitter)
     memcpy(message.payload, data +3, textLength-3);
 
     const uint8_t result = envoi_data(message, node);
-    return result == 7 ? 0 : result;
+    return result == 7 ? 0 : result;*/
+    return 0;
 }
 
 static bool extractNumeriquePrefix(const uint8_t* message, uint32_t maxValue,
@@ -4480,8 +4498,11 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
         {
           if (p.var != nullptr) {
             uint8_t v = (uint8_t)valeur;
+            if (p.persist_nvs &&
+                ((p.key == nullptr) || (p.key[0] == '\0') ||
+                 (preferences_nvs.putUChar(p.key, v) == 0)))
+              break;
             *((uint8_t*)p.var) = v;
-            if (p.key != nullptr && p.key[0] != '\0') preferences_nvs.putUChar(p.key, v);
             res = 0;
             // If changing cycle related value trigger timer update when appropriate
             if (p.var == (void*)&periode_cycle || (p.var == (void*)&mode_rapide)) {  //strcmp(p.key, "cycle") == 0)
@@ -4493,8 +4514,11 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
         {
           if (p.var != nullptr) {
             uint16_t v = (uint16_t)valeur;
+            if (p.persist_nvs &&
+                ((p.key == nullptr) || (p.key[0] == '\0') ||
+                 (preferences_nvs.putUShort(p.key, v) == 0)))
+              break;
             *((uint16_t*)p.var) = v;
-            if (p.key != nullptr && p.key[0] != '\0') preferences_nvs.putUShort(p.key, v);
             res = 0;
             if (p.var == (void*)&periode_cycle || strcmp(p.key, "cycle") == 0) {
               modif_timer_cycle();
@@ -4505,8 +4529,11 @@ uint8_t requete_SetReg(int param, float valeurf, uint8_t secu)
         {
           if (p.var != nullptr) {
             uint32_t v = (uint32_t)valeur;
+            if (p.persist_nvs &&
+                ((p.key == nullptr) || (p.key[0] == '\0') ||
+                 (preferences_nvs.putULong(p.key, v) == 0)))
+              break;
             *((uint32_t*)p.var) = v;
-            if (p.key != nullptr && p.key[0] != '\0') preferences_nvs.putULong(p.key, v);
             res = 0;
           }
         }
@@ -5147,8 +5174,42 @@ static void httpProtocolRequestTask(void *parameter)
 static uint8_t writeRoutedProtocolFrame(uint8_t destination, const uint8_t *frame,
                                         uint16_t frameLength, bool appendAsciiTerminator)
 {
+  if ((frame == nullptr) || (frameLength < 5))
+  {
+    Serial.printf("[ROUTE] Trame trop courte %i\n\r", frameLength);
+    return 2;
+  }
+  uint8_t type = frame[0] & 0x80;
   const uint8_t route = findUartRoute(destination);
   size_t written = 0;
+
+  uint8_t nativeFrameLength = frameLength;
+  bool hasCrc = (frame[2] & 0x80);
+  if (type)  hasCrc = (frame[3] & 0x80);
+
+  if (hasCrc)
+  {
+    uint8_t crc = 0;
+    for (uint16_t i = 0; i < frameLength; ++i)
+      crc += frame[i];
+    if (crc != frame[frameLength])
+    {
+      Serial.println("[ESP-NOW ROUTE] CRC binaire incorrect");
+      return 2;
+    }
+  }
+
+  if (frameLength >= MAX_PAYLOAD-1)
+  {
+    Serial.printf("[ROUTE] Trame trop longue %i\n\r", frameLength);
+    return 2;
+  }
+  if (type && (frame[2]+3 != frameLength))
+  {
+    Serial.printf("[ROUTE] Longueur binaire invalide %i %i\n\r", frameLength, frame[2]);
+    return 2;
+  }
+
   if (route == HTTP_ROUTE)
     return publishHttpProtocolReply(frame, frameLength) ? 0 : 4;
 
@@ -5176,69 +5237,24 @@ static uint8_t writeRoutedProtocolFrame(uint8_t destination, const uint8_t *fram
   }
   if (route == ESPNOW_ROUTE)
   {
-    if ((frame == nullptr) || (frameLength < 3))
-    {
-      Serial.println("[ESP-NOW ROUTE] Trame trop courte");
-      return 2;
-    }
-
-    if ((frame[0] & 0x80) != 0)
-    {
-      if (frameLength < 4)
-      {
-        Serial.println("[ESP-NOW ROUTE] Trame binaire trop courte");
-        return 2;
-      }
-
-      const uint8_t messageLength = frame[2];
-      const uint16_t nativeFrameLength =
-          static_cast<uint16_t>(messageLength) + 3;
-      if ((messageLength < 4) || (messageLength > MAX_PAYLOAD + 4))
-      {
-        Serial.println("[ESP-NOW ROUTE] Longueur binaire invalide");
-        return 2;
-      }
-      const bool hasCrc =
-          (frameLength == nativeFrameLength + 1) && ((frame[3] & 0x80) != 0);
-      if (((frameLength != nativeFrameLength) && !hasCrc) ||
-          (frameLength > MSG_SIZE - 1))
-      {
-        Serial.println("[ESP-NOW ROUTE] Trame binaire invalide");
-        return 2;
-      }
-
-      if (hasCrc)
-      {
-        uint8_t crc = 0;
-        for (uint16_t i = 3; i < nativeFrameLength; ++i)
-          crc += frame[i];
-        if (crc != frame[nativeFrameLength])
-        {
-          Serial.println("[ESP-NOW ROUTE] CRC binaire incorrect");
-          return 2;
-        }
-      }
-
       uint8_t node = 0;
       if (ident_node(destination, &node) != 0)
       {
-        Serial.printf("[ESP-NOW ROUTE] Node %c non enregistre\n\r",
-                      destination);
+        Serial.printf("[ESP-NOW ROUTE] Node %c non enregistre\n\r", destination);
         return 3;
       }
 
-      Message_Struct message = {};
-      memcpy(&message, frame, nativeFrameLength);
-      if (hasCrc)
-        reinterpret_cast<uint8_t *>(&message)[3] &= 0x7F;
+      St_Message_t message = {};
+      memcpy(&message.msg, frame, frameLength);
+      message.longueur = frameLength;
       const uint8_t result = envoi_data(message, node);
       if (result != 0 && result != 7)
         Serial.printf("[ESP-NOW ROUTE] Echec envoi au Node %c: %u\n\r",
                       destination, static_cast<unsigned>(result));
       return result == 7 ? 0 : result;
-    }
+  }
 
-    uint16_t bodyLength = frameLength - 2;
+    /*uint16_t bodyLength = frameLength - 2;
     if (appendAsciiTerminator && bodyLength > 0 &&
         frame[frameLength - 1] == '\r')
       --bodyLength;
@@ -5265,11 +5281,12 @@ static uint8_t writeRoutedProtocolFrame(uint8_t destination, const uint8_t *fram
       Serial.printf("[ESP-NOW ROUTE] Echec envoi message ASCII: %u\n\r",
                     static_cast<unsigned>(result));
     return result;
-  }
+  }*/
 
   Serial.printf("[UART ROUTE] Destination '%c' absente de la table\n\r", destination);
   return 3;
 }
+
 
 static uint8_t envoie_mess_ASC_v(uint8_t emitter, const char *format,
                                  va_list args)
@@ -5801,19 +5818,14 @@ void traitement_rx(St_Message_t& mess)
 
 #ifndef END_NODE
   const uint8_t emetteur = message_in[1] & 0x7F;
-  const bool recuEspNow = mess.interface == ESPNOW_ROUTE;
-  const bool ackLocal =
-      recuEspNow && (destination == My_Address) && (message_in[3] == 'K');
+
   const bool emetteurExclu =
       (emetteur == protocolLocalAddress()) ||
       (emetteur == (My_Address & 0x7F)) ||
       (emetteur == UART_ADDRESS_ESP) ||
       ((emetteur >= '+') && (emetteur <= '5'));
-  const bool receptionExterne =
-      recuEspNow ||
-      ((mess.interface != HTTP_ROUTE) && (localDispatchDepth == 0));
 
-  if (receptionExterne && !ackLocal && !emetteurExclu)
+  if (!localDispatchDepth && !emetteurExclu)
   {
     uint8_t node = 0;
     if (conversion_node(emetteur, &node) != 1)
@@ -6071,7 +6083,7 @@ void traitement_rx(St_Message_t& mess)
               messag[1] = 2;
 							reponse_mess_bin(message_in, messag);  // binaire
         }
-        if ((message_in[3] == '5') && (message_in[4] == 'R'))
+        if ((message_in[3] == '5') && (message_in[4] == 'R'))   // T5
         {
           uint8_t commandLength = longueur_m;
           if (commandLength &&
@@ -6200,59 +6212,57 @@ void traitement_rx(St_Message_t& mess)
       if ((longueur_m >= 5) && (message_in[2] == 'W') &&
           (message_in[3] == 'L') && (message_in[4] == 'T'))  // WLT : liste transferts de fichiers en cours
       {
-        uint8_t commandLength = longueur_m;
-        while (commandLength > 0 &&
-               (message_in[commandLength - 1] == '\r' ||
-                message_in[commandLength - 1] == '\n' ||
-                message_in[commandLength - 1] == '\0'))
-          --commandLength;
+        #ifdef ENVOI_LORA
+          uint8_t commandLength = longueur_m;
+          while (commandLength > 0 &&
+                (message_in[commandLength - 1] == '\r' ||
+                  message_in[commandLength - 1] == '\n' ||
+                  message_in[commandLength - 1] == '\0'))
+            --commandLength;
 
-        if (commandLength != 6 || message_in[5] != 'r')
-        {
-          reponse_mess_ASC(message_in, "%cWLT :ERR format",
-                           message_in[1] & 0x7F);
-        }
-        else
-        {
-          #ifdef ENVOI_LORA
-                    uint8_t transferNode = 0;
-                    uint32_t totalSize = 0;
-                    uint32_t receivedSize = 0;
-                    const uint8_t transferStatus =
-                        obtenir_infos_transfert_fichier_lora(
-                            &transferNode, &totalSize, &receivedSize);
-          #else
-                    const uint8_t transferStatus = 1;
-          #endif
-          if (transferStatus == 1)
-            reponse_mess_ASC(message_in, "%cWLT :aucun transfert",
-                             message_in[1] & 0x7F);
-          else if (transferStatus != 0)
-            reponse_mess_ASC(message_in, "%cWLT :ERR lecture",
-                             message_in[1] & 0x7F);
+          if (commandLength != 6 || message_in[5] != 'r')
+          {
+            reponse_mess_ASC(message_in, "%cWLT :ERR format",
+                            message_in[1] & 0x7F);
+          }
           else
           {
-            const uint32_t received =
-                (receivedSize > totalSize) ? totalSize : receivedSize;
-            const uint32_t sizeInTenthsOfKo =
-                static_cast<uint32_t>(
-                    (static_cast<uint64_t>(totalSize) + 50U) / 100U);
-            const uint32_t progress =
-                totalSize == 0
-                    ? 0
-                    : static_cast<uint32_t>(
-                          (static_cast<uint64_t>(received) * 100U) /
-                          totalSize);
-            reponse_mess_ASC(
-                message_in, "%cWLT :Node:%c %lu,%luko %lu%%",
-                message_in[1] & 0x7F, static_cast<char>(transferNode),
-                static_cast<unsigned long>(sizeInTenthsOfKo / 10U),
-                static_cast<unsigned long>(sizeInTenthsOfKo % 10U),
-                static_cast<unsigned long>(progress));
+            uint8_t transferNode = 0;
+            uint32_t totalSize = 0;
+            uint32_t receivedSize = 0;
+            const uint8_t transferStatus =
+                obtenir_infos_transfert_fichier_lora(
+                    &transferNode, &totalSize, &receivedSize);
+
+            if (transferStatus == 1)
+              reponse_mess_ASC(message_in, "%cWLT :aucun transfert",
+                              message_in[1] & 0x7F);
+            else if (transferStatus != 0)
+              reponse_mess_ASC(message_in, "%cWLT :ERR lecture",
+                              message_in[1] & 0x7F);
+            else
+            {
+              const uint32_t received =
+                  (receivedSize > totalSize) ? totalSize : receivedSize;
+              const uint32_t sizeInTenthsOfKo =
+                  static_cast<uint32_t>(
+                      (static_cast<uint64_t>(totalSize) + 50U) / 100U);
+              const uint32_t progress =
+                  totalSize == 0
+                      ? 0
+                      : static_cast<uint32_t>(
+                            (static_cast<uint64_t>(received) * 100U) /
+                            totalSize);
+              reponse_mess_ASC(
+                  message_in, "%cWLT :Node:%c %lu,%luko %lu%%",
+                  message_in[1] & 0x7F, static_cast<char>(transferNode),
+                  static_cast<unsigned long>(sizeInTenthsOfKo / 10U),
+                  static_cast<unsigned long>(sizeInTenthsOfKo % 10U),
+                  static_cast<unsigned long>(progress));
+            }
           }
-        }
-        localDispatchDepth--;
-        return;
+          localDispatchDepth--;
+        #endif
       }
 
       if ((longueur_m >= 5) && (message_in[2] == 'W') &&
@@ -7300,7 +7310,6 @@ server.on("/verif", HTTP_GET, [](AsyncWebServerRequest *request){
 
         context->request = request->pause();
         context->message = {};
-        context->message.interface = HTTP_ROUTE;
         const uint16_t bodyLength = reg.length() - 1;
         const uint16_t wireLength = bodyLength + 3;
         context->message.msg[0] = reg[0];
@@ -7903,7 +7912,7 @@ uint16_t decod_asc16 (uint8_t * index)
 	return val;
 }
 
-static uint8_t envoyer_data_gateway_direct(Message_Struct *mess_esp, uint8_t node)
+static uint8_t envoyer_data_gateway_direct(St_Message_t *mess_esp, uint8_t node)
 {
   if (node < NB_NODES &&
       (Node[node].mac_node[0] || Node[node].mac_node[3] ||
@@ -8022,7 +8031,7 @@ uint8_t traitement_queue_data_gateway(uint8_t mise_veille, uint8_t node)
     return result;
   }
 
-  Message_Struct message;
+  St_Message_t message;
   uint8_t messageSize = 0;
   bool hasMessage = false;
 
@@ -8041,7 +8050,8 @@ uint8_t traitement_queue_data_gateway(uint8_t mise_veille, uint8_t node)
       }
       else
       {
-        node_buffer_read_message(node, &message, messageSize);
+        node_buffer_read_message(node, message.msg, messageSize);
+        message.longueur = messageSize;
         hasMessage = true;
       }
     }
@@ -8050,10 +8060,10 @@ uint8_t traitement_queue_data_gateway(uint8_t mise_veille, uint8_t node)
 
   if (hasMessage && result == 0)
   {
-    if (log_detail>=4)  Serial.printf("Message statut avant1  : %u\n\r", message.statut);
+    //if (log_detail>=4)  Serial.printf("Message statut avant1  : %u\n\r", message.statut);
     if (log_detail>=4) Serial.printf("Node buffer used: %u, messageSize: %u\n\r", node_buffer_used(node), messageSize);
-    if (node_buffer_used(node) == messageSize+1) message.statut = (message.statut | 0b100);
-    if (log_detail>=4)  Serial.printf("Message statut apres: %u\n\r", message.statut);
+    //if (node_buffer_used(node) == messageSize+1) message.statut = (message.statut | 0b100);
+    //if (log_detail>=4)  Serial.printf("Message statut apres: %u\n\r", message.statut);
     result = envoyer_data_gateway_direct(&message, node);
     if (log_detail >= 3)
       Serial.printf("Message envoye : result=%d, longueur=%d\n\r",
@@ -8134,7 +8144,7 @@ uint8_t traitement_queue_data_gateway(uint8_t mise_veille, uint8_t node)
 // 1à2: message mis en queue, test d'envoi mais erreur
 // 3à6 : erreur
 // 7: ok :mis en queue ok mais pas envoyé car node en veille
-uint8_t envoi_data(Message_Struct mess_esp, uint8_t node)
+uint8_t envoi_data(St_Message_t mess_esp, uint8_t node)
 {
   if (node >= NB_NODES) return 3;
 
@@ -8150,9 +8160,9 @@ uint8_t envoi_data(Message_Struct mess_esp, uint8_t node)
   if (!ensure_gateway_queue())
     return 3;
 
-  const size_t messageSize = mess_esp.longueur + 3;
+  const size_t messageSize = mess_esp.longueur;
   if (messageSize < 5 || messageSize > 220 ||
-      messageSize > sizeof(Message_Struct))
+      messageSize > sizeof(St_Message_t))
     return 3;
 
   if (xSemaphoreTake(gatewayQueueMutex, portMAX_DELAY) != pdTRUE)
@@ -8165,9 +8175,9 @@ uint8_t envoi_data(Message_Struct mess_esp, uint8_t node)
     xSemaphoreGive(gatewayQueueMutex);  // pas assez de place dans le buffer
     return 5;
   }
-  mess_esp.statut = (mess_esp.statut & 0x1F) | 0x40;  // bit 0 à 5
+  //mess_esp.statut = (mess_esp.statut & 0x1F) | 0x40;  // bit 0 à 5
 
-  node_buffer_write_message(node, &mess_esp, static_cast<uint8_t>(messageSize));
+  node_buffer_write_message(node, mess_esp.msg, static_cast<uint8_t>(messageSize));
   xSemaphoreGive(gatewayQueueMutex);
 
   // Un échec d'ack laisse le premier bloc en tête ; une nouvelle insertion
@@ -8186,7 +8196,7 @@ uint8_t envoi_data(Message_Struct mess_esp, uint8_t node)
   if (log_detail>=2) {
     for (size_t i = 0; i < messageSize; i++)
     {
-      Serial.printf("%02X ", ((uint8_t*)&mess_esp)[i]);
+      Serial.printf("%02X ", static_cast<uint8_t>(mess_esp.msg[i]));
     }
     Serial.println();
   }
@@ -8202,7 +8212,7 @@ uint8_t envoi_data(Message_Struct mess_esp, uint8_t node)
   }
 }
 
-uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, Message_Struct * message)
+uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, St_Message_t * message)
 {
   uint8_t result = false;
   if (log_detail >= 3) Serial.printf("\n--- Essai canal %d ---\n\r", channel);
@@ -8256,18 +8266,20 @@ uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, Message_Struc
 
   ackReceived = 0;
   ackChannel = -1;
-  ackExpectedSequence = message->num_seq;
-  esp_err_t resulta = esp_now_send(peerInfo->peer_addr, (uint8_t *) message, message->longueur + 3);
+  ackExpectedSequence = 0;  // TODO
+  esp_err_t resulta = esp_now_send(peerInfo->peer_addr, reinterpret_cast<const uint8_t *>(message->msg), message->longueur);
 
   if (log_detail >= 1)
   {
     Serial.printf("Envoi message : ");
-    for (int i = 0; i < message->longueur + 3; i++) Serial.printf("%02X ", ((uint8_t*)message)[i]);
+    for (int i = 0; i < message->longueur; i++) Serial.printf("%02X ", message->msg[i]);
       Serial.println();
   }
 
   if (resulta == ESP_OK)
   {
+    ackReceived = 1;
+    /* TODO
     if (message->statut & 0b1000)
     {
       ackReceived = 1;  // pas d'ack demandé => ok
@@ -8281,7 +8293,7 @@ uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, Message_Struc
         wait++;
       }
       if (ackReceived && (log_detail >= 2)) Serial.printf("✅ Ack Recu en %i ms\n\r", wait * 5);
-    }
+    }*/
     if (ackReceived)
     {
       result = true;
@@ -8290,7 +8302,7 @@ uint8_t envoi_now(uint8_t channel, esp_now_peer_info_t * peerInfo, Message_Struc
         last_wifi_channel = actual_channel;
         requete_SetReg(42, last_wifi_channel, 1);
         WIFI_CHANNEL = last_wifi_channel;
-        Serial.printf("🔄 Mise à jour canal WiFi valide: %d\n\r", WIFI_CHANNEL);
+        Serial.printf("Mise a jour canal WiFi valide: %d\n\r", WIFI_CHANNEL);
       }
     }
   }
@@ -8307,10 +8319,10 @@ void OnDataSent(const wifi_tx_info_t* info, esp_now_send_status_t status)
 void OnDataSent(const uint8_t* mac_addr, esp_now_send_status_t status)
 #endif
 {
-    /*if (status == ESP_NOW_SEND_SUCCESS) {
+    if (status == ESP_NOW_SEND_SUCCESS) {
         ackReceived = true;
         ackChannel = WiFi.channel();  // canal courant
-    }*/
+    }
 }
 
 float absoluteHumidity(float temperature, float relativeHumidity)
@@ -8324,8 +8336,8 @@ float absoluteHumidity(float temperature, float relativeHumidity)
 void traitement_reveil_periodique()
 {
   // envoi d'un message pour signaler le réveil périodique
-  Serial.printf("longueur HV2%i\n\r", strlen("HV2"));
-  envoi_mess_esp("HV2");
+  Serial.printf("envoi HV2%i\n\r", strlen("HV2"));
+  envoie_mess_ASC(0, "BV2");
 
 }
 
@@ -8386,9 +8398,11 @@ void Capteur_message_recu(St_Message_t &msgE)
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
   if ((info == nullptr) || (info->src_addr == nullptr) ||
-      (data == nullptr) || (len < 7) ||
-      (len > (int)sizeof(Message_Struct))) {
-    Serial.println("[ESP-NOW RX] Longueur de message invalide");
+      (data == nullptr) || (len < 5) ||
+      (len > (int)sizeof(Message_Struct)) || 
+      (len > MAX_PAYLOAD + 4))
+  {
+    Serial.printf("[ESP-NOW RX] Longueur de message invalide %i\n\r", len);
     return;
   }
 
@@ -8400,40 +8414,40 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
   espRecv.rssi = last_rssi;
 
   memcpy(espRecv.src_addr, info->src_addr, 6);
-  memcpy(&espRecv.msg, data, len);
+  memcpy(&espRecv.msg.msg, data, len);
   espRecv.len = len;
-  if ((espRecv.msg.longueur < 4) ||
-      (espRecv.msg.longueur > MAX_PAYLOAD + 4) ||
-      (len != (int)espRecv.msg.longueur + 3))
-  {
-    Serial.println("[ESP-NOW RX] En-tete Message_Struct invalide");
-    return;
-  }
+  espRecv.msg.longueur = len;
 
-  if (log_detail>=1)
+  uint8_t type = espRecv.msg.msg[0] & 0x80;
+  uint8_t destinataire = espRecv.msg.msg[0] & 0x7F;
+  uint8_t emetteur = espRecv.msg.msg[1] & 0x7F;
+
+
+  if (log_detail>=3)
   {
+    Serial.printf("lg esp_now:%i\n\r", len);
     // Afficher le canal WiFi actuel
     uint8_t current_channel;
     wifi_second_chan_t second;
     esp_wifi_get_channel(&current_channel, &second);
-    Serial.printf("Message du node:%c canal:%d\n\r", espRecv.msg.emetteur, current_channel);
+    Serial.printf("Message du node:%c canal:%d\n\r", emetteur, current_channel);
     Serial.printf("   Donnees recues: ");
-    for (uint8_t i = 0; i < len; i++) Serial.printf("%02X ", ((uint8_t*)&(espRecv.msg))[i]);
+    for (uint8_t i = 0; i < len; i++) Serial.printf("%02X ", static_cast<uint8_t>(espRecv.msg.msg[i]));
     Serial.println();
   }
 
 
-  if (((espRecv.msg.destinataire & 0x7F) == My_Address) &&
-      (espRecv.msg.code == 'K'))
+  // Reception d'un Ack  - binaire
+  if  ((type) && (destinataire == My_Address)  && (espRecv.msg.msg[3] == 'K'))
   {
     if (log_detail>=1) Serial.println("Ack recu");
-    if (ackExpectedSequence == espRecv.msg.num_seq)
+    if (ackExpectedSequence == espRecv.msg.msg[5])
     {
       if (log_detail>=2) Serial.println("Ack recu correct");
       ackReceived = true;
 
       uint8_t node;
-      if (ident_node(espRecv.msg.emetteur, &node) == 0)
+      if (ident_node(emetteur, &node) == 0)
       {
         const time_t timestamp_now = time(nullptr);
         if (init_time != 0 && timestamp_now > 0 &&
@@ -8442,7 +8456,7 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
               static_cast<uint32_t>(timestamp_now);
         else
           Serial.println("[ACK] Heure systeme invalide pour le node");
-        if (espRecv.msg.code2 == 1)
+        if (espRecv.msg.msg[4] == 1)  // code 2
         {
           if (log_detail>=2) Serial.println("Le node distant a des messages en attente a envoyer");
           if (((My_statut & 3) != 3) && (gatewayQueueTimer[node] != NULL))
@@ -8472,7 +8486,7 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 
 void envoi_ack(St_Message_t &msg)
 {
-  Message_Struct ack_msg;
+/*  St_Message_t ack_msg;
   ack_msg.destinataire = msg.msg[0] | 0x80;  // bit fort à 1 pour indiquer que c'est un message hexadécimal
   ack_msg.emetteur = My_Address ;
   ack_msg.longueur = 4+0;  // longueur du payload
@@ -8487,7 +8501,7 @@ void envoi_ack(St_Message_t &msg)
   if (!res_node)   // On ne renvoie un ack qu'a un node deja valide
   {
     if (node_buffer_used(node) > 0) ack_msg.code2 = 1;  // il y a des messages dans la queue d'envoi
-    envoi_data(ack_msg, node);
+    envoi_data(ack_msg, node);*/
 
     /*esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, src_addr, ESP_NOW_ETH_ALEN);
@@ -8515,7 +8529,7 @@ void envoi_ack(St_Message_t &msg)
       Serial.printf("❌ Erreur envoi ACK: %i\n", result);
     }*/
 
-  }
+  //}
 }
 
 
@@ -9034,3 +9048,4 @@ bool write_capt_SD(uint8_t emetteur, const char *format, ...)
   free(ligne);
   return succes;
 }
+

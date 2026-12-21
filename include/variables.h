@@ -6,7 +6,26 @@
 
 //----------    CONFIGURATION  ---------------------------
 
-//#define END_NODE // Si non defini : il s'agit de la gateway
+#define END_NODE // Si non defini : il s'agit de la gateway
+
+#define Add_ESP32_Gateway 'B'
+
+#ifdef END_NODE
+     #define ADDRESS 'D'   // mettre a jour surtout l'eeprom : 01VEF22:Adresse
+     //#define ESP32_ATTACHED_TO_STM32  // ESP32 est raccorde a un STM32 par UART; commenter pour un ESP autonome.
+    //#define ESP_VEILLE     // Rôle principal 
+     //#define CAMERA
+     //#define STM32  // Liaison UART avec le STM32 sur GPIO44 (RX) et GPIO43 (TX)
+     //#define ENVOI_LORA
+     #define NB_NODES 1
+
+#else   // Gateway
+   #define ADDRESS Add_ESP32_Gateway  // Gateway ESP32   // mettre a jour aussi l'eeprom : 01VEF22:Adresse
+   #define NB_NODES 10  // 10 capteurs (camera, temp,..)
+   #define STM32  // Liaison UART avec le STM32 sur GPIO44 (RX) et GPIO43 (TX)
+   #define ENVOI_LORA
+   #define TELEGRAM
+#endif
 
 //-------------------------------------------------------
 
@@ -31,7 +50,7 @@
 
 
 // variables externes
-#define Version "V1.4"
+#define Version "V1.5"
 
 
 
@@ -47,7 +66,6 @@
 #define ESP32_S3
 //#define ESP32_Fire2
 
-//#define ESP_VEILLE     // Rôle principal 
 //#define ESP_TJ_ACTIF
 
 #ifdef ESP_VEILLE
@@ -90,20 +108,9 @@
 #define SDCARD
 //#define Temp_int_DHT22
 
+#define SERVER_ADD 'H'  // envoi des donnees capteur au serveur gateway
 
-#ifdef END_NODE
-  // Device address identifier used in filenames (single letter or short string)
-     #define ADDRESS 'D'   // mettre a jour aussi l'eeprom : 01VEF22:Adresse
-     #define CAMERA
-     #define ESP32_ATTACHED_TO_STM32  // ESP32 est raccorde a un STM32 par UART; commenter pour un ESP autonome.
-     #define ENVOI_LORA
-     #define NB_NODES 1
-#else
-   #define ADDRESS 'B'  // Gateway ESP32   // mettre a jour aussi l'eeprom : 01VEF22:Adresse
-   #define NB_NODES 10  // 10 capteurs (camera, temp,..)
-   #define ENVOI_LORA
-   #define TELEGRAM
-#endif
+
 
 #define LATITUDE "48.8461"  // Garches => pour récupération Temp Ext
 #define LONGITUDE "2.1889"
@@ -117,7 +124,6 @@
 
 //#define Wifi_AP    // AP sinon STA
 
-#define STM32  // Liaison UART avec le STM32 sur GPIO44 (RX) et GPIO43 (TX)
 // #define OTA
 
 
@@ -130,7 +136,6 @@ const uint8_t MAC_SERVEUR[] = {0xB0, 0xCB, 0xD8, 0xE9, 0x0C, 0x74};
 #define MSG_SIZE 110
 #define MAX_PAYLOAD  MSG_SIZE-8
 #define MAX_TEMP 30   // taille max autorisée pour l'envoi des temp/humid
-#define SERVER_ADD 'H'
 
 constexpr uint8_t NB_MSG_TELEGRAM = 40;
 
@@ -145,7 +150,6 @@ typedef struct __attribute__((packed)) {   // packed permet d'éviter les octets
     uint8_t payload[MAX_PAYLOAD];
 } Message_Struct;
 
-uint8_t envoi_data(Message_Struct mess_esp, uint8_t node);
 
 #define NB_OCTETS_NODE_TX 5000  // Définir la taille du buffer de transmission vers la gateway
 
@@ -188,7 +192,8 @@ typedef struct Param {
   uint32_t max16;   // numeric upper bound
  
   uint32_t def_u16; // default numeric value (fits U8/U16/U32)
-  uint8_t rtc_vali;  // 1: value retained in RTC RAM; 0: reload from NVS on RTC-valid boot
+  uint8_t rtc_retained; // 1: preserve the value when RTC state is valid
+  uint8_t persist_nvs;  // 1: write parameter changes to NVS
   const char* def_str;
   void* var;
   uint8_t size;      // taille du buffer (0 pour U8/U16)
@@ -248,6 +253,8 @@ extern uint8_t Lim10m, Lim1h, Lim24h;
 extern uint16_t val_test;
 extern uint8_t battery_level;
 extern uint8_t photo_video_en_cours;
+
+extern uint8_t param_tx; // parametre d'ack pour communication esp_now : 0:non 1:oui
 
 // Current camera JPEG quality (camera sensor 'quality' value, e.g. 63..4)
 extern uint8_t current_sensor_quality;
@@ -327,7 +334,6 @@ typedef struct {
 typedef struct {
   uint16_t longueur;  // longueur
   char msg[MSG_SIZE];
-  uint8_t interface;
 } St_Message_t;
 
 typedef struct {
@@ -360,6 +366,7 @@ typedef struct {
 extern const UartRouteEntry uartRouteTable[];
 extern const uint8_t uartRouteTableCount;
 
+uint8_t envoi_data(St_Message_t mess_esp, uint8_t node);
 float readBatteryVoltage();
 uint8_t lectureHeure();
 void requete_status(char* json_response, uint8_t socket, uint8_t type);
@@ -533,7 +540,7 @@ typedef struct {
 // Structure pour la queue de réception ESP-NOW (message + adresse source)
 typedef struct {
   uint8_t src_addr[6];
-  Message_Struct msg;
+  St_Message_t msg;
   int len;
   int8_t rssi;
 } EspNowRecvMsg_t;
